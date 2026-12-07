@@ -13,6 +13,8 @@ local clipboard = setclipboard or toclipboard
 local fireSignal = firesignal
 
 local CONTACT_LIMIT = 0.70
+local MIN_CONTACT_LIMIT = 0.16
+local SPEED_FOR_FULL_CONTACT_LIMIT = 220
 local MAX_DISTANCE = 180
 local MIN_CLOSING_SPEED = 8
 local HIT_RADIUS = 12
@@ -455,6 +457,11 @@ local function debugCandidate(ball, info, target, from, reason, st, now)
         "SOURCE=", info.contactSource,
         "CENTER_ETA=", string.format("%.3f", info.centerETA),
         "CONTACT=", string.format("%.3f", info.contact),
+        "LIMIT=", string.format("%.3f", math.clamp(
+            CONTACT_LIMIT * (info.speed / SPEED_FOR_FULL_CONTACT_LIMIT),
+            MIN_CONTACT_LIMIT,
+            CONTACT_LIMIT
+        )),
         "MISS=", string.format("%.2f", info.miss),
         "REASON=", reason
     )
@@ -569,8 +576,22 @@ local function processBall(ball, root, now)
         return
     end
 
-    if info.contact > CONTACT_LIMIT then
-        debugCandidate(ball, info, target, from, "CONTACT_TOO_LATE", st, now)
+    local effectiveContactLimit = math.clamp(
+        CONTACT_LIMIT * (info.speed / SPEED_FOR_FULL_CONTACT_LIMIT),
+        MIN_CONTACT_LIMIT,
+        CONTACT_LIMIT
+    )
+
+    if info.contact > effectiveContactLimit then
+        debugCandidate(
+            ball,
+            info,
+            target,
+            from,
+            "CONTACT_TOO_LATE_LIMIT_" .. string.format("%.3f", effectiveContactLimit),
+            st,
+            now
+        )
         return
     end
 
@@ -651,7 +672,10 @@ log("[AUTO PARRY] Acceleration requires stable consecutive samples")
 log("[AUTO PARRY] Distance-trend contact prediction enabled")
 log("[AUTO PARRY] Sudden speed changes reset acceleration history")
 log("[AUTO PARRY] Contact inside hit radius bypasses closing-speed rejection")
-log("[AUTO PARRY] Contact limit:", CONTACT_LIMIT)
+log("[AUTO PARRY] Maximum contact limit:", CONTACT_LIMIT)
+log("[AUTO PARRY] Adaptive contact timing enabled")
+log("[AUTO PARRY] Minimum contact limit:", MIN_CONTACT_LIMIT)
+log("[AUTO PARRY] Full contact limit at speed:", SPEED_FOR_FULL_CONTACT_LIMIT)
 log("[AUTO PARRY] Hit radius:", HIT_RADIUS)
 log("[AUTO PARRY] Explicit target required")
 log("[AUTO PARRY] Press X to stop")
