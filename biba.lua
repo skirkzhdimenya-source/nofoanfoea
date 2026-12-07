@@ -18,7 +18,7 @@ local MIN_CLOSING_SPEED = 8
 local HIT_RADIUS = 12
 local REARM_DELAY = 0.12
 local DEBUG_INTERVAL = 0.15
-local ACCEL_SAMPLE_INTERVAL = 0.08
+local ACCEL_SAMPLE_INTERVAL = 0
 local ACCEL_SMOOTHING = 0.35
 local MAX_ACCELERATION = 1200
 local PREDICTION_HORIZON = 1.0
@@ -443,13 +443,8 @@ local function processBall(ball, root, now)
         return
     end
 
-    if info.speed < MIN_CLOSING_SPEED then
+    if info.speed < MIN_CLOSING_SPEED and info.distance > HIT_RADIUS then
         debugCandidate(ball, info, target, from, "SPEED_TOO_LOW", st, now)
-        return
-    end
-
-    if info.closing <= MIN_CLOSING_SPEED then
-        debugCandidate(ball, info, target, from, "NOT_CLOSING", st, now)
         return
     end
 
@@ -531,6 +526,8 @@ end
 
 log("[AUTO PARRY] Started")
 log("[AUTO PARRY] Contact-time detection enabled")
+log("[AUTO PARRY] Acceleration sampled every Heartbeat")
+log("[AUTO PARRY] Contact inside hit radius bypasses closing-speed rejection")
 log("[AUTO PARRY] Contact limit:", CONTACT_LIMIT)
 log("[AUTO PARRY] Hit radius:", HIT_RADIUS)
 log("[AUTO PARRY] Explicit target required")
