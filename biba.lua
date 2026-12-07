@@ -24,6 +24,11 @@ local MAX_ACCELERATION = 700
 local ACCEL_MIN_MAGNITUDE = 35
 local ACCEL_DIRECTION_DOT = 0.65
 local ACCEL_REQUIRED_STABLE_SAMPLES = 2
+local TREND_REQUIRED_SAMPLES = 2
+local TREND_SMOOTHING = 0.65
+local SPEED_DROP_RESET_RATIO = 0.72
+local SPEED_RISE_RESET_RATIO = 1.45
+local VELOCITY_DIRECTION_RESET_DOT = 0.60
 local PREDICTION_HORIZON = 1.0
 local PREDICTION_STEP = 0.01
 
@@ -235,60 +240,115 @@ local function predict(ball, root, st, now)
     if not st.sampleVelocity then
         st.sampleVelocity = velocity
         st.sampleTime = now
+        st.sampleDistance = distance
         st.acceleration = Vector3.zero
         st.lastMeasuredAcceleration = nil
         st.accelerationStableSamples = 0
+        st.distanceClosing = 0
+        st.distanceClosingSamples = 0
     elseif now - st.sampleTime >= ACCEL_SAMPLE_INTERVAL then
         local dt = now - st.sampleTime
 
         if dt > 0 then
-            local measuredAcceleration =
-                (velocity - st.sampleVelocity) / dt
+            local previousVelocity = st.sampleVelocity
+            local previousSpeed = previousVelocity.Magnitude
+            local currentSpeed = velocity.Magnitude
+            local directionDot = 1
 
-            local measuredMagnitude = measuredAcceleration.Magnitude
-
-            if measuredMagnitude > MAX_ACCELERATION then
-                measuredAcceleration =
-                    measuredAcceleration.Unit * MAX_ACCELERATION
-                measuredMagnitude = MAX_ACCELERATION
+            if previousSpeed > 1 and currentSpeed > 1 then
+                directionDot = previousVelocity.Unit:Dot(velocity.Unit)
             end
 
-            if measuredMagnitude < ACCEL_MIN_MAGNITUDE then
-                st.accelerationStableSamples = 0
-                st.lastMeasuredAcceleration = nil
-                st.acceleration =
-                    (st.acceleration or Vector3.zero):Lerp(
-                        Vector3.zero,
-                        0.5
-                    )
-            else
-                local previousMeasured = st.lastMeasuredAcceleration
+            local speedDropped =
+                previousSpeed > 25
+                and currentSpeed < previousSpeed * SPEED_DROP_RESET_RATIO
 
-                if previousMeasured
-                    and previousMeasured.Magnitude >= ACCEL_MIN_MAGNITUDE
-                    and previousMeasured.Unit:Dot(measuredAcceleration.Unit)
-                        >= ACCEL_DIRECTION_DOT then
-                    st.accelerationStableSamples =
-                        (st.accelerationStableSamples or 0) + 1
+            local speedJumped =
+                previousSpeed > 25
+                and currentSpeed > previousSpeed * SPEED_RISE_RESET_RATIO
+
+            local directionChanged =
+                previousSpeed > 25
+                and currentSpeed > 25
+                and directionDot < VELOCITY_DIRECTION_RESET_DOT
+
+            local discontinuity =
+                speedDropped or speedJumped or directionChanged
+
+            local measuredDistanceClosing =
+                (st.sampleDistance - distance) / dt
+
+            if measuredDistanceClosing > MIN_CLOSING_SPEED then
+                if (st.distanceClosingSamples or 0) > 0 then
+                    st.distanceClosing =
+                        st.distanceClosing
+                        + (measuredDistanceClosing - st.distanceClosing)
+                            * TREND_SMOOTHING
+                    st.distanceClosingSamples =
+                        (st.distanceClosingSamples or 0) + 1
                 else
-                    st.accelerationStableSamples = 1
-                    st.acceleration = Vector3.zero
+                    st.distanceClosing = measuredDistanceClosing
+                    st.distanceClosingSamples = 1
+                end
+            else
+                st.distanceClosing = 0
+                st.distanceClosingSamples = 0
+            end
+
+            if discontinuity then
+                st.acceleration = Vector3.zero
+                st.lastMeasuredAcceleration = nil
+                st.accelerationStableSamples = 0
+            else
+                local measuredAcceleration =
+                    (velocity - previousVelocity) / dt
+
+                local measuredMagnitude = measuredAcceleration.Magnitude
+
+                if measuredMagnitude > MAX_ACCELERATION then
+                    measuredAcceleration =
+                        measuredAcceleration.Unit * MAX_ACCELERATION
+                    measuredMagnitude = MAX_ACCELERATION
                 end
 
-                st.lastMeasuredAcceleration = measuredAcceleration
-
-                if st.accelerationStableSamples
-                    >= ACCEL_REQUIRED_STABLE_SAMPLES then
+                if measuredMagnitude < ACCEL_MIN_MAGNITUDE then
+                    st.accelerationStableSamples = 0
+                    st.lastMeasuredAcceleration = nil
                     st.acceleration =
                         (st.acceleration or Vector3.zero):Lerp(
-                            measuredAcceleration,
-                            ACCEL_SMOOTHING
+                            Vector3.zero,
+                            0.5
                         )
+                else
+                    local previousMeasured = st.lastMeasuredAcceleration
+
+                    if previousMeasured
+                        and previousMeasured.Magnitude >= ACCEL_MIN_MAGNITUDE
+                        and previousMeasured.Unit:Dot(measuredAcceleration.Unit)
+                            >= ACCEL_DIRECTION_DOT then
+                        st.accelerationStableSamples =
+                            (st.accelerationStableSamples or 0) + 1
+                    else
+                        st.accelerationStableSamples = 1
+                        st.acceleration = Vector3.zero
+                    end
+
+                    st.lastMeasuredAcceleration = measuredAcceleration
+
+                    if st.accelerationStableSamples
+                        >= ACCEL_REQUIRED_STABLE_SAMPLES then
+                        st.acceleration =
+                            (st.acceleration or Vector3.zero):Lerp(
+                                measuredAcceleration,
+                                ACCEL_SMOOTHING
+                            )
+                    end
                 end
             end
         end
 
         st.sampleVelocity = velocity
+        st.sampleDistance = distance
         st.sampleTime = now
     end
 
@@ -302,6 +362,20 @@ local function predict(ball, root, st, now)
     local centerETA = closing > 0 and distance / closing or math.huge
     local missDistance = distance
     local contactTime = distance <= HIT_RADIUS and 0 or math.huge
+    local contactSource = distance <= HIT_RADIUS and "INSIDE_RADIUS" or "TRAJECTORY"
+
+    local distanceTrendContact = math.huge
+
+    if (st.distanceClosingSamples or 0) >= TREND_REQUIRED_SAMPLES
+        and (st.distanceClosing or 0) > MIN_CLOSING_SPEED then
+        distanceTrendContact =
+            math.max(0, distance - HIT_RADIUS) / st.distanceClosing
+
+        if distanceTrendContact < contactTime then
+            contactTime = distanceTrendContact
+            contactSource = "DISTANCE_TREND"
+        end
+    end
 
     local previousTime = 0
     local previousDistance = distance
@@ -353,7 +427,10 @@ local function predict(ball, root, st, now)
         miss = missDistance,
         contact = contactTime,
         acceleration = accelerationMagnitude,
-        accelerationSamples = st.accelerationStableSamples or 0
+        accelerationSamples = st.accelerationStableSamples or 0,
+        distanceClosing = st.distanceClosing or 0,
+        distanceClosingSamples = st.distanceClosingSamples or 0,
+        contactSource = contactSource
     }
 end
 
@@ -373,6 +450,9 @@ local function debugCandidate(ball, info, target, from, reason, st, now)
         "SPEED=", string.format("%.2f", info.speed),
         "ACCEL=", string.format("%.2f", info.acceleration),
         "ACCEL_STABLE=", info.accelerationSamples,
+        "DIST_CLOSING=", string.format("%.2f", info.distanceClosing),
+        "TREND_SAMPLES=", info.distanceClosingSamples,
+        "SOURCE=", info.contactSource,
         "CENTER_ETA=", string.format("%.3f", info.centerETA),
         "CONTACT=", string.format("%.3f", info.contact),
         "MISS=", string.format("%.2f", info.miss),
@@ -565,6 +645,8 @@ log("[AUTO PARRY] Started")
 log("[AUTO PARRY] Contact-time detection enabled")
 log("[AUTO PARRY] Ball checked every Heartbeat")
 log("[AUTO PARRY] Acceleration requires stable consecutive samples")
+log("[AUTO PARRY] Distance-trend contact prediction enabled")
+log("[AUTO PARRY] Sudden speed changes reset acceleration history")
 log("[AUTO PARRY] Contact inside hit radius bypasses closing-speed rejection")
 log("[AUTO PARRY] Contact limit:", CONTACT_LIMIT)
 log("[AUTO PARRY] Hit radius:", HIT_RADIUS)
