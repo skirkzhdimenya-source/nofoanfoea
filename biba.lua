@@ -15,7 +15,7 @@ local fireSignal = firesignal
 local CONTACT_LIMIT = 0.70
 local MAX_DISTANCE = 180
 local MIN_CLOSING_SPEED = 8
-local HIT_RADIUS = 6
+local HIT_RADIUS = 12
 local REARM_DELAY = 0.12
 local DEBUG_INTERVAL = 0.15
 
