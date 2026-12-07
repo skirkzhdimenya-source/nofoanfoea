@@ -18,6 +18,11 @@ local MIN_CLOSING_SPEED = 8
 local HIT_RADIUS = 12
 local REARM_DELAY = 0.12
 local DEBUG_INTERVAL = 0.15
+local ACCEL_SAMPLE_INTERVAL = 0.08
+local ACCEL_SMOOTHING = 0.35
+local MAX_ACCELERATION = 1200
+local PREDICTION_HORIZON = 1.0
+local PREDICTION_STEP = 0.01
 
 local state = {
     alive = true,
@@ -213,7 +218,7 @@ local function getBlockButton()
     return nil
 end
 
-local function predict(ball, root)
+local function predict(ball, root, st, now)
     local relative = ball.Position - root.Position
     local distance = relative.Magnitude
 
@@ -224,36 +229,86 @@ local function predict(ball, root)
     local velocity =
         ball.AssemblyLinearVelocity - root.AssemblyLinearVelocity
 
+    if not st.sampleVelocity then
+        st.sampleVelocity = velocity
+        st.sampleTime = now
+        st.acceleration = Vector3.zero
+    elseif now - st.sampleTime >= ACCEL_SAMPLE_INTERVAL then
+        local dt = now - st.sampleTime
+
+        if dt > 0 then
+            local measuredAcceleration =
+                (velocity - st.sampleVelocity) / dt
+
+            local accelerationMagnitude = measuredAcceleration.Magnitude
+
+            if accelerationMagnitude > MAX_ACCELERATION then
+                measuredAcceleration =
+                    measuredAcceleration.Unit * MAX_ACCELERATION
+            end
+
+            st.acceleration =
+                (st.acceleration or Vector3.zero):Lerp(
+                    measuredAcceleration,
+                    ACCEL_SMOOTHING
+                )
+        end
+
+        st.sampleVelocity = velocity
+        st.sampleTime = now
+    end
+
+    local acceleration = st.acceleration or Vector3.zero
+    local accelerationMagnitude = acceleration.Magnitude
+
     local speedSquared = velocity:Dot(velocity)
     local speed = math.sqrt(speedSquared)
     local closing = -relative.Unit:Dot(velocity)
 
     local centerETA = closing > 0 and distance / closing or math.huge
-    local missDistance = math.huge
-    local contactTime = math.huge
+    local missDistance = distance
+    local contactTime = distance <= HIT_RADIUS and 0 or math.huge
 
-    if speedSquared > 0 then
-        local projection = -relative:Dot(velocity) / speedSquared
+    local previousTime = 0
+    local previousDistance = distance
+    local steps = math.ceil(PREDICTION_HORIZON / PREDICTION_STEP)
 
-        if projection >= 0 then
-            missDistance = (relative + velocity * projection).Magnitude
+    for i = 1, steps do
+        local t = math.min(i * PREDICTION_STEP, PREDICTION_HORIZON)
+        local predictedPosition =
+            relative + velocity * t + acceleration * (0.5 * t * t)
+        local predictedDistance = predictedPosition.Magnitude
+
+        if predictedDistance < missDistance then
+            missDistance = predictedDistance
         end
 
-        local a = speedSquared
-        local b = 2 * relative:Dot(velocity)
-        local c = relative:Dot(relative) - HIT_RADIUS * HIT_RADIUS
+        if contactTime == math.huge
+            and previousDistance > HIT_RADIUS
+            and predictedDistance <= HIT_RADIUS then
 
-        local discriminant = b * b - 4 * a * c
+            local low = previousTime
+            local high = t
 
-        if c <= 0 then
-            contactTime = 0
-        elseif discriminant >= 0 then
-            local first = (-b - math.sqrt(discriminant)) / (2 * a)
+            for _ = 1, 9 do
+                local middle = (low + high) * 0.5
+                local middlePosition =
+                    relative
+                    + velocity * middle
+                    + acceleration * (0.5 * middle * middle)
 
-            if first >= 0 then
-                contactTime = first
+                if middlePosition.Magnitude <= HIT_RADIUS then
+                    high = middle
+                else
+                    low = middle
+                end
             end
+
+            contactTime = high
         end
+
+        previousTime = t
+        previousDistance = predictedDistance
     end
 
     return {
@@ -262,7 +317,8 @@ local function predict(ball, root)
         closing = closing,
         centerETA = centerETA,
         miss = missDistance,
-        contact = contactTime
+        contact = contactTime,
+        acceleration = accelerationMagnitude
     }
 end
 
@@ -280,6 +336,7 @@ local function debugCandidate(ball, info, target, from, reason, st, now)
         "FROM=", from,
         "DIST=", string.format("%.2f", info.distance),
         "SPEED=", string.format("%.2f", info.speed),
+        "ACCEL=", string.format("%.2f", info.acceleration),
         "CENTER_ETA=", string.format("%.3f", info.centerETA),
         "CONTACT=", string.format("%.3f", info.contact),
         "MISS=", string.format("%.2f", info.miss),
@@ -316,7 +373,7 @@ local function processBall(ball, root, now)
         ballStates[ball] = st
     end
 
-    local info = predict(ball, root)
+    local info = predict(ball, root, st, now)
 
     if not info or info.distance > MAX_DISTANCE then
         return
@@ -426,6 +483,7 @@ local function processBall(ball, root, now)
         "TARGET=", target,
         "DIST=", string.format("%.2f", info.distance),
         "SPEED=", string.format("%.2f", info.speed),
+        "ACCEL=", string.format("%.2f", info.acceleration),
         "CENTER_ETA=", string.format("%.3f", info.centerETA),
         "CONTACT=", string.format("%.3f", info.contact),
         "MISS=", string.format("%.2f", info.miss)
