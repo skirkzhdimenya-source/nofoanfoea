@@ -523,6 +523,7 @@ local function processBall(ball, root, now)
         "DIST=", string.format("%.2f", info.distance),
         "SPEED=", string.format("%.2f", info.speed),
         "ACCEL=", string.format("%.2f", info.acceleration),
+        "ACCEL_STABLE=", info.accelerationSamples,
         "CENTER_ETA=", string.format("%.3f", info.centerETA),
         "CONTACT=", string.format("%.3f", info.contact),
         "MISS=", string.format("%.2f", info.miss)
