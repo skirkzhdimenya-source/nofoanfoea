@@ -18,9 +18,12 @@ local MIN_CLOSING_SPEED = 8
 local HIT_RADIUS = 12
 local REARM_DELAY = 0.12
 local DEBUG_INTERVAL = 0.15
-local ACCEL_SAMPLE_INTERVAL = 0
-local ACCEL_SMOOTHING = 0.35
-local MAX_ACCELERATION = 1200
+local ACCEL_SAMPLE_INTERVAL = 0.05
+local ACCEL_SMOOTHING = 0.20
+local MAX_ACCELERATION = 700
+local ACCEL_MIN_MAGNITUDE = 35
+local ACCEL_DIRECTION_DOT = 0.65
+local ACCEL_REQUIRED_STABLE_SAMPLES = 2
 local PREDICTION_HORIZON = 1.0
 local PREDICTION_STEP = 0.01
 
@@ -233,6 +236,8 @@ local function predict(ball, root, st, now)
         st.sampleVelocity = velocity
         st.sampleTime = now
         st.acceleration = Vector3.zero
+        st.lastMeasuredAcceleration = nil
+        st.accelerationStableSamples = 0
     elseif now - st.sampleTime >= ACCEL_SAMPLE_INTERVAL then
         local dt = now - st.sampleTime
 
@@ -240,18 +245,47 @@ local function predict(ball, root, st, now)
             local measuredAcceleration =
                 (velocity - st.sampleVelocity) / dt
 
-            local accelerationMagnitude = measuredAcceleration.Magnitude
+            local measuredMagnitude = measuredAcceleration.Magnitude
 
-            if accelerationMagnitude > MAX_ACCELERATION then
+            if measuredMagnitude > MAX_ACCELERATION then
                 measuredAcceleration =
                     measuredAcceleration.Unit * MAX_ACCELERATION
+                measuredMagnitude = MAX_ACCELERATION
             end
 
-            st.acceleration =
-                (st.acceleration or Vector3.zero):Lerp(
-                    measuredAcceleration,
-                    ACCEL_SMOOTHING
-                )
+            if measuredMagnitude < ACCEL_MIN_MAGNITUDE then
+                st.accelerationStableSamples = 0
+                st.lastMeasuredAcceleration = nil
+                st.acceleration =
+                    (st.acceleration or Vector3.zero):Lerp(
+                        Vector3.zero,
+                        0.5
+                    )
+            else
+                local previousMeasured = st.lastMeasuredAcceleration
+
+                if previousMeasured
+                    and previousMeasured.Magnitude >= ACCEL_MIN_MAGNITUDE
+                    and previousMeasured.Unit:Dot(measuredAcceleration.Unit)
+                        >= ACCEL_DIRECTION_DOT then
+                    st.accelerationStableSamples =
+                        (st.accelerationStableSamples or 0) + 1
+                else
+                    st.accelerationStableSamples = 1
+                    st.acceleration = Vector3.zero
+                end
+
+                st.lastMeasuredAcceleration = measuredAcceleration
+
+                if st.accelerationStableSamples
+                    >= ACCEL_REQUIRED_STABLE_SAMPLES then
+                    st.acceleration =
+                        (st.acceleration or Vector3.zero):Lerp(
+                            measuredAcceleration,
+                            ACCEL_SMOOTHING
+                        )
+                end
+            end
         end
 
         st.sampleVelocity = velocity
@@ -318,7 +352,8 @@ local function predict(ball, root, st, now)
         centerETA = centerETA,
         miss = missDistance,
         contact = contactTime,
-        acceleration = accelerationMagnitude
+        acceleration = accelerationMagnitude,
+        accelerationSamples = st.accelerationStableSamples or 0
     }
 end
 
@@ -337,6 +372,7 @@ local function debugCandidate(ball, info, target, from, reason, st, now)
         "DIST=", string.format("%.2f", info.distance),
         "SPEED=", string.format("%.2f", info.speed),
         "ACCEL=", string.format("%.2f", info.acceleration),
+        "ACCEL_STABLE=", info.accelerationSamples,
         "CENTER_ETA=", string.format("%.3f", info.centerETA),
         "CONTACT=", string.format("%.3f", info.contact),
         "MISS=", string.format("%.2f", info.miss),
@@ -526,7 +562,8 @@ end
 
 log("[AUTO PARRY] Started")
 log("[AUTO PARRY] Contact-time detection enabled")
-log("[AUTO PARRY] Acceleration sampled every Heartbeat")
+log("[AUTO PARRY] Ball checked every Heartbeat")
+log("[AUTO PARRY] Acceleration requires stable consecutive samples")
 log("[AUTO PARRY] Contact inside hit radius bypasses closing-speed rejection")
 log("[AUTO PARRY] Contact limit:", CONTACT_LIMIT)
 log("[AUTO PARRY] Hit radius:", HIT_RADIUS)
