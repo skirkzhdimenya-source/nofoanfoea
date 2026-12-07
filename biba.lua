@@ -630,6 +630,7 @@ local function processBall(ball, root, now)
         "SOURCE=", info.contactSource,
         "CENTER_ETA=", string.format("%.3f", info.centerETA),
         "CONTACT=", string.format("%.3f", info.contact),
+        "LIMIT=", string.format("%.3f", effectiveContactLimit),
         "MISS=", string.format("%.2f", info.miss)
     )
 
