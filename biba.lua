@@ -373,6 +373,14 @@ local function processBall(ball, root, now)
         ballStates[ball] = st
     end
 
+    if st.predictFrom ~= from or st.predictTarget ~= target then
+        st.sampleVelocity = nil
+        st.sampleTime = nil
+        st.acceleration = Vector3.zero
+        st.predictFrom = from
+        st.predictTarget = target
+    end
+
     local info = predict(ball, root, st, now)
 
     if not info or info.distance > MAX_DISTANCE then
