@@ -27,7 +27,7 @@ local MAX_PING_BUFFER = 0.060
 local MAX_VISUAL_RADIUS = 42
 local MAX_LINEAR_MISS = 22
 local MIN_CLOSING_SPEED = 7
-local POSITION_VELOCITY_MAX_AGE = 0.10
+local POSITION_VELOCITY_MAX_AGE = 0.05
 local TARGET_STABLE_TIME = 0.025
 local TARGET_STABLE_SAMPLES = 2
 
@@ -1297,10 +1297,13 @@ local function processFrame()
         radiusAdornment.CFrame = CFrame.new()
         radiusAdornment.Radius = visualCandidate.zoneRadius
         radiusAdornment.Visible = true
-        radiusAdornment.Color3 = visualCandidate.eta <= visualCandidate.window
-            and not visualCandidate.ballState.fired
-            and Color3.fromRGB(255, 175, 70)
-            or Color3.fromRGB(80, 205, 255)
+        radiusAdornment.Color3 =
+            visualCandidate.linearMiss > MAX_LINEAR_MISS
+            and Color3.fromRGB(235, 155, 75)
+            or (visualCandidate.eta <= visualCandidate.window
+                and not visualCandidate.ballState.fired
+                and Color3.fromRGB(255, 175, 70)
+                or Color3.fromRGB(80, 205, 255))
 
         zoneLabel.Text = string.format(
             "TRIGGER SHELL %s | ETA %.2f / %.2f\nMISS %.1f / %.0f | R %.1f",
@@ -1355,7 +1358,9 @@ local function processFrame()
                 "LINEAR_MISS=", string.format("%.1f", actionCandidate.linearMiss),
                 "SPEED_SOURCE=", actionCandidate.speedSource,
                 "POSITION_SPEED=", string.format("%.2f", actionCandidate.positionSpeed),
-                "POSITION_AGE_MS=", string.format("%.0f", actionCandidate.positionAge * 1000),
+                "POSITION_AGE_MS=", actionCandidate.positionAge == math.huge
+                    and "inf"
+                    or string.format("%.0f", actionCandidate.positionAge * 1000),
                 "ZOOMIES_SPEED=", string.format("%.2f", actionCandidate.zoomiesSpeed),
                 "ASSEMBLY_SPEED=", string.format("%.2f", actionCandidate.assemblySpeed),
                 "ETA_CONTACT=", string.format("%.3f", actionCandidate.eta),
