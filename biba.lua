@@ -735,7 +735,7 @@ local function processBall(ball, root, now)
         CONTACT_LIMIT
     )
 
-    if target == player.Name and info.contact < math.huge then
+    if target == player.Name and not st.fired and info.contact < math.huge then
         local visualRadius = getDynamicTriggerRadius(info, effectiveContactLimit)
         local visualScore = info.contact
 
