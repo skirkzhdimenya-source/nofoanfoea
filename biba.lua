@@ -81,7 +81,7 @@ gui.DisplayOrder = 999
 gui.Parent = player:WaitForChild("PlayerGui")
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(245, 112)
+frame.Size = UDim2.fromOffset(245, 151)
 frame.Position = UDim2.new(1, -265, 0, 100)
 frame.BackgroundColor3 = Color3.fromRGB(25, 28, 38)
 frame.BorderSizePixel = 0
@@ -136,9 +136,16 @@ local toggleButton = makeButton(
     Color3.fromRGB(35, 135, 85)
 )
 
+local radiusButton = makeButton(
+    "РАДИУС: ВКЛ",
+    UDim2.new(1, -24, 0, 29),
+    UDim2.fromOffset(12, 80),
+    Color3.fromRGB(45, 95, 135)
+)
+
 local statusLabel = Instance.new("TextLabel")
 statusLabel.Size = UDim2.new(1, -24, 0, 20)
-statusLabel.Position = UDim2.fromOffset(12, 82)
+statusLabel.Position = UDim2.fromOffset(12, 119)
 statusLabel.BackgroundTransparency = 1
 statusLabel.Text = state.lastStatus
 statusLabel.TextColor3 = Color3.fromRGB(185, 195, 210)
@@ -146,6 +153,35 @@ statusLabel.TextSize = 11
 statusLabel.Font = Enum.Font.Gotham
 statusLabel.TextXAlignment = Enum.TextXAlignment.Left
 statusLabel.Parent = frame
+
+local radiusAdornment = Instance.new("SphereHandleAdornment")
+radiusAdornment.Name = "AutoParryRadius"
+radiusAdornment.Adornee = nil
+radiusAdornment.Radius = HIT_RADIUS
+radiusAdornment.Color3 = Color3.fromRGB(80, 205, 255)
+radiusAdornment.Transparency = 0.28
+radiusAdornment.AlwaysOnTop = false
+radiusAdornment.ZIndex = 5
+radiusAdornment.CFrame = CFrame.new()
+radiusAdornment.Visible = true
+radiusAdornment.Parent = workspace
+
+state.radiusVisible = true
+
+local function setRadiusVisible(value)
+    state.radiusVisible = value
+    radiusAdornment.Visible = value
+    radiusButton.Text = value and "РАДИУС: ВКЛ" or "РАДИУС: ВЫКЛ"
+    radiusButton.BackgroundColor3 = value
+        and Color3.fromRGB(45, 95, 135)
+        or Color3.fromRGB(75, 75, 85)
+end
+
+radiusButton.Activated:Connect(function()
+    if state.alive then
+        setRadiusVisible(not state.radiusVisible)
+    end
+end)
 
 local function setEnabled(value)
     state.enabled = value
@@ -202,6 +238,10 @@ local function stop()
     if state.noobParryConnection then
         state.noobParryConnection:Disconnect()
         state.noobParryConnection = nil
+    end
+
+    if radiusAdornment then
+        radiusAdornment:Destroy()
     end
 
     log("[AUTO PARRY] Completely stopped")
@@ -733,6 +773,10 @@ local function processBall(ball, root, now)
         return
     end
 
+    if info.distance <= HIT_RADIUS then
+        radiusAdornment.Color3 = Color3.fromRGB(255, 190, 75)
+    end
+
     local effectiveContactLimit = math.clamp(
         CONTACT_LIMIT * (info.speed / SPEED_FOR_FULL_CONTACT_LIMIT),
         MIN_CONTACT_LIMIT,
@@ -869,13 +913,18 @@ state.heartbeat = RunService.Heartbeat:Connect(function()
         statusLabel.Text = state.enabled and state.lastStatus or "Автоблок выключен"
     end
 
+    local character = player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+
+    radiusAdornment.Radius = HIT_RADIUS
+    radiusAdornment.Adornee = state.radiusVisible and root or nil
+
     if not state.enabled then
         return
     end
 
-    local character = player.Character
-    local root = character and character:FindFirstChild("HumanoidRootPart")
     local ballsFolder = workspace:FindFirstChild("Balls")
+    radiusAdornment.Color3 = Color3.fromRGB(80, 205, 255)
 
     if not root or not ballsFolder then
         state.lastStatus = "Ожидание персонажа / мяча"
