@@ -24,13 +24,15 @@ local MIN_TRIGGER_TTI = 0.10
 local SPEED_WINDOW_REDUCTION = 0.0004
 local PING_WINDOW_FACTOR = 0.50
 local MAX_PING_BUFFER = 0.060
-local MAX_VISUAL_RADIUS = 48
+local MAX_VISUAL_RADIUS = 42
+local MAX_LINEAR_MISS = 22
 local MIN_CLOSING_SPEED = 7
+local POSITION_VELOCITY_MAX_AGE = 0.10
 local TARGET_STABLE_TIME = 0.025
 local TARGET_STABLE_SAMPLES = 2
 
 local RETRY_INTERVAL = 0.15
-local FALLBACK_CONFIRM_WINDOW = 0.55
+local FALLBACK_CONFIRM_WINDOW = 0.32
 local DEBUG_INTERVAL = 0.16
 local POSITION_SAMPLE_MIN_DT = 0.012
 local POSITION_SAMPLE_MAX_DT = 0.25
@@ -562,14 +564,21 @@ local function getBallVelocity(ball, ballState, now)
     local position = ball.Position
     local zoomiesVelocity = readZoomiesVelocity(ball)
 
-    local observedVelocity = nil
-
     if ballState.lastPosition and ballState.lastPositionAt then
         local dt = now - ballState.lastPositionAt
 
         if dt >= POSITION_SAMPLE_MIN_DT then
             if dt <= POSITION_SAMPLE_MAX_DT then
-                observedVelocity = (position - ballState.lastPosition) / dt
+                local measuredVelocity =
+                    (position - ballState.lastPosition) / dt
+
+                if measuredVelocity.Magnitude > 0.5 then
+                    ballState.lastObservedVelocity = measuredVelocity
+                    ballState.lastObservedVelocityAt = now
+                end
+            else
+                ballState.lastObservedVelocity = nil
+                ballState.lastObservedVelocityAt = nil
             end
 
             ballState.lastPosition = position
@@ -580,8 +589,16 @@ local function getBallVelocity(ball, ballState, now)
         ballState.lastPositionAt = now
     end
 
+    local cachedObservedVelocity = ballState.lastObservedVelocity
+    local cachedObservedAt = ballState.lastObservedVelocityAt
+    local observedAge = cachedObservedAt and now - cachedObservedAt or math.huge
+    local observedIsFresh =
+        cachedObservedVelocity ~= nil
+        and observedAge <= POSITION_VELOCITY_MAX_AGE
+
     local zoomiesSpeed = zoomiesVelocity and zoomiesVelocity.Magnitude or 0
-    local positionSpeed = observedVelocity and observedVelocity.Magnitude or 0
+    local positionSpeed =
+        observedIsFresh and cachedObservedVelocity.Magnitude or 0
     local assemblySpeed = 0
 
     local assemblyOk, assemblyVelocity = pcall(function()
@@ -592,19 +609,43 @@ local function getBallVelocity(ball, ballState, now)
         assemblySpeed = assemblyVelocity.Magnitude
     end
 
-    if zoomiesVelocity and zoomiesSpeed > 0.5 then
-        return zoomiesVelocity, zoomiesSpeed, "ZOOMIES", zoomiesSpeed, positionSpeed, assemblySpeed
+    if observedIsFresh and positionSpeed > 0.5 then
+        return cachedObservedVelocity,
+            positionSpeed,
+            "POSITION_DELTA",
+            zoomiesSpeed,
+            positionSpeed,
+            assemblySpeed,
+            observedAge
     end
 
-    if observedVelocity and positionSpeed > 0.5 then
-        return observedVelocity, positionSpeed, "POSITION_DELTA", zoomiesSpeed, positionSpeed, assemblySpeed
+    if zoomiesVelocity and zoomiesSpeed > 0.5 then
+        return zoomiesVelocity,
+            zoomiesSpeed,
+            "ZOOMIES",
+            zoomiesSpeed,
+            positionSpeed,
+            assemblySpeed,
+            observedAge
     end
 
     if zoomiesVelocity then
-        return zoomiesVelocity, zoomiesSpeed, "ZOOMIES_ZERO", zoomiesSpeed, positionSpeed, assemblySpeed
+        return zoomiesVelocity,
+            zoomiesSpeed,
+            "ZOOMIES_ZERO",
+            zoomiesSpeed,
+            positionSpeed,
+            assemblySpeed,
+            observedAge
     end
 
-    return Vector3.zero, 0, "NO_SPEED", zoomiesSpeed, positionSpeed, assemblySpeed
+    return Vector3.zero,
+        0,
+        "NO_SPEED",
+        zoomiesSpeed,
+        positionSpeed,
+        assemblySpeed,
+        observedAge
 end
 
 local function getBallState(ball, target, from, now)
@@ -687,6 +728,8 @@ local function logBall(
     zoneRadius,
     pingMs,
     alignment,
+    linearMiss,
+    positionAge,
     reason,
     ballState,
     zoomiesSpeed,
@@ -714,9 +757,12 @@ local function logBall(
         "POSITION_SPEED=", string.format("%.2f", positionSpeed),
         "ASSEMBLY_SPEED_DIAGNOSTIC=", string.format("%.2f", assemblySpeed),
         "ALIGN=", string.format("%.2f", alignment),
+        "LINEAR_MISS=", linearMiss == math.huge and "inf" or string.format("%.1f", linearMiss),
+        "MISS_LIMIT=", string.format("%.1f", MAX_LINEAR_MISS),
         "ETA_CONTACT=", eta == math.huge and "inf" or string.format("%.3f", eta),
         "WINDOW=", string.format("%.3f", window),
         "ZONE_RADIUS=", string.format("%.1f", zoneRadius),
+        "POSITION_AGE_MS=", positionAge == math.huge and "inf" or string.format("%.0f", positionAge * 1000),
         "PING_MS=", string.format("%.0f", pingMs),
         "FLIGHT=", ballState.flightId,
         "FIRED=", ballState.fired,
@@ -883,6 +929,21 @@ if noobRemote and noobRemote:IsA("RemoteEvent") then
     state.noobConnection = noobRemote.OnClientEvent:Connect(function()
         if state.alive then
             log("[AUTO PARRY] NoobParryHappened received; game parry lock reset")
+
+            local pending = state.pendingFallback
+
+            if pending and pending.localAccepted then
+                pending.ballState.lastAttempt = os.clock()
+                state.pendingFallback = nil
+
+                log(
+                    "[AUTO PARRY] Game reset arrived without ParrySuccess",
+                    "BALL=", pending.ballName,
+                    "SERVER_CONFIRMED=false",
+                    "RETRY_UNLOCKED=true"
+                )
+            end
+
             copyReport()
         end
     end)
@@ -1075,7 +1136,7 @@ local function processFrame()
             local from = ball:GetAttribute("from")
             local ballState = getBallState(ball, rawTarget, from, now)
 
-            local velocity, speed, speedSource, zoomiesSpeed, positionSpeed, assemblySpeed =
+            local velocity, speed, speedSource, zoomiesSpeed, positionSpeed, assemblySpeed, positionAge =
                 getBallVelocity(ball, ballState, now)
 
             local offset = ball.Position - root.Position
@@ -1100,9 +1161,17 @@ local function processFrame()
             local closingSpeed = 0
             local alignment = 0
 
+            local linearMiss = math.huge
+
             if relativeSpeed > 0.5 and distance > 0.001 then
-                alignment = relativeVelocity.Unit:Dot(toPlayer)
+                alignment = math.clamp(relativeVelocity.Unit:Dot(toPlayer), -1, 1)
                 closingSpeed = relativeVelocity:Dot(toPlayer)
+
+                if alignment > 0 then
+                    linearMiss = distance * math.sqrt(
+                        math.max(0, 1 - alignment * alignment)
+                    )
+                end
             end
 
             local targetConfirmed =
@@ -1144,7 +1213,10 @@ local function processFrame()
                         zoomiesSpeed = zoomiesSpeed,
                         positionSpeed = positionSpeed,
                         assemblySpeed = assemblySpeed,
+                        positionAge = positionAge,
                         alignment = alignment,
+                        linearMiss = linearMiss,
+                        pathAligned = linearMiss <= MAX_LINEAR_MISS,
                         from = from,
                         pingMs = pingMs
                     }
@@ -1153,9 +1225,15 @@ local function processFrame()
                         visualCandidate = candidate
                     end
 
-                    local reason = eta <= effectiveWindow
-                        and "INSIDE_CONTACT_WINDOW"
-                        or "WAITING_FOR_CONTACT_WINDOW"
+                    local reason
+
+                    if linearMiss > MAX_LINEAR_MISS then
+                        reason = "WAITING_FOR_PATH_TO_BEND"
+                    elseif eta <= effectiveWindow then
+                        reason = "INSIDE_CONTACT_WINDOW"
+                    else
+                        reason = "WAITING_FOR_CONTACT_WINDOW"
+                    end
 
                     logBall(
                         ball,
@@ -1170,6 +1248,8 @@ local function processFrame()
                         zoneRadius,
                         pingMs,
                         alignment,
+                        linearMiss,
+                        positionAge,
                         reason,
                         ballState,
                         zoomiesSpeed,
@@ -1178,6 +1258,7 @@ local function processFrame()
                     )
 
                     if not ballState.fired
+                        and linearMiss <= MAX_LINEAR_MISS
                         and eta <= effectiveWindow
                         and (not actionCandidate or eta < actionCandidate.eta) then
                         actionCandidate = candidate
@@ -1196,6 +1277,8 @@ local function processFrame()
                         CONTACT_RADIUS,
                         pingMs,
                         alignment,
+                        linearMiss,
+                        positionAge,
                         "NO_RADIAL_APPROACH",
                         ballState,
                         zoomiesSpeed,
@@ -1220,19 +1303,22 @@ local function processFrame()
             or Color3.fromRGB(80, 205, 255)
 
         zoneLabel.Text = string.format(
-            "TRIGGER SHELL %s | ETA %.2f / %.2f\nCLOSE %.0f | R %.1f | PING %.0f",
+            "TRIGGER SHELL %s | ETA %.2f / %.2f\nMISS %.1f / %.0f | R %.1f",
             visualCandidate.ball.Name,
             visualCandidate.eta,
             visualCandidate.window,
-            visualCandidate.closingSpeed,
-            visualCandidate.zoneRadius,
-            visualCandidate.pingMs
+            visualCandidate.linearMiss,
+            MAX_LINEAR_MISS,
+            visualCandidate.zoneRadius
         )
 
-        zoneLabel.TextColor3 = visualCandidate.eta <= visualCandidate.window
-            and not visualCandidate.ballState.fired
-            and Color3.fromRGB(255, 190, 75)
-            or Color3.fromRGB(145, 190, 220)
+        zoneLabel.TextColor3 =
+            visualCandidate.linearMiss > MAX_LINEAR_MISS
+            and Color3.fromRGB(235, 155, 75)
+            or (visualCandidate.eta <= visualCandidate.window
+                and not visualCandidate.ballState.fired
+                and Color3.fromRGB(255, 190, 75)
+                or Color3.fromRGB(145, 190, 220))
     else
         radiusAdornment.Adornee = nil
         radiusAdornment.Visible = false
@@ -1266,6 +1352,12 @@ local function processFrame()
                 "SPEED=", string.format("%.2f", actionCandidate.speed),
                 "CLOSING=", string.format("%.2f", actionCandidate.closingSpeed),
                 "ALIGN=", string.format("%.2f", actionCandidate.alignment),
+                "LINEAR_MISS=", string.format("%.1f", actionCandidate.linearMiss),
+                "SPEED_SOURCE=", actionCandidate.speedSource,
+                "POSITION_SPEED=", string.format("%.2f", actionCandidate.positionSpeed),
+                "POSITION_AGE_MS=", string.format("%.0f", actionCandidate.positionAge * 1000),
+                "ZOOMIES_SPEED=", string.format("%.2f", actionCandidate.zoomiesSpeed),
+                "ASSEMBLY_SPEED=", string.format("%.2f", actionCandidate.assemblySpeed),
                 "ETA_CONTACT=", string.format("%.3f", actionCandidate.eta),
                 "WINDOW=", string.format("%.3f", actionCandidate.window),
                 "ZONE_RADIUS=", string.format("%.1f", actionCandidate.zoneRadius),
@@ -1321,7 +1413,9 @@ log("[AUTO PARRY] Tracking every realBall in workspace.Balls")
 log("[AUTO PARRY] Block condition: target == LocalPlayer.Name")
 log("[AUTO PARRY] Primary velocity: ball.zoomies.VectorVelocity")
 log("[AUTO PARRY] Fallback velocity: measured Position delta")
-log("[AUTO PARRY] Impact ETA uses radial relative velocity and CONTACT_RADIUS=", CONTACT_RADIUS)
+log("[AUTO PARRY] Impact ETA uses measured movement velocity when fresh, ZOOMIES as fallback")
+log("[AUTO PARRY] Trigger gate includes instantaneous straight-path miss <=", MAX_LINEAR_MISS)
+log("[AUTO PARRY] This path miss is a predictor, not the server hitbox radius")
 log("[AUTO PARRY] Ping compensation uses half the measured Data Ping RTT; cap=", MAX_PING_BUFFER)
 log("[AUTO PARRY] Sphere is a predicted trigger-time shell, NOT the server parry hitbox")
 log("[AUTO PARRY] Server ParrySuccess is the only confirmation that consumes a ball")
