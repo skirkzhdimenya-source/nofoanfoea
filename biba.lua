@@ -6,70 +6,64 @@ end
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local RS = game:GetService("ReplicatedStorage")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
 
 local player = Players.LocalPlayer
-local clipboard = setclipboard or toclipboard
 local fireSignal = firesignal
+local getConnections = getconnections
+local getUpvalues = getupvalues
+local getUpvalue = getupvalue
+local debugGetUpvalue = debug and debug.getupvalue
+local debugInfo = debug and debug.info
+local clipboard = setclipboard or toclipboard
 
-local CONTACT_LIMIT = 0.70
-local MIN_CONTACT_LIMIT = 0.16
-local SPEED_FOR_FULL_CONTACT_LIMIT = 220
-local MAX_DISTANCE = 180
-local MIN_CLOSING_SPEED = 8
-local HIT_RADIUS = 12
-local MAX_VISUAL_RADIUS = 65
-local REARM_DELAY = 0.12
-local REARM_DISTANCE_GAIN = 18
-local REARM_RETURN_DISTANCE = 8
-local DEBUG_INTERVAL = 0.15
-local ACCEL_SAMPLE_INTERVAL = 0.05
-local ACCEL_SMOOTHING = 0.35
-local MAX_ACCELERATION = 700
-local ACCEL_MIN_MAGNITUDE = 8
-local ACCEL_DIRECTION_DOT = 0.20
-local TREND_REQUIRED_SAMPLES = 3
-local TREND_SMOOTHING = 0.45
-local DISTANCE_HISTORY_INTERVAL = 0.035
-local DISTANCE_HISTORY_WINDOW = 0.22
-local DISTANCE_HISTORY_MAX_SAMPLES = 8
-local SPEED_DROP_RESET_RATIO = 0.72
-local SPEED_RISE_RESET_RATIO = 1.45
-local VELOCITY_DIRECTION_RESET_DOT = 0.60
-local PREDICTION_HORIZON = 1.0
-local PREDICTION_STEP = 0.01
+local TRIGGER_TTI = 0.55
+local RETRY_INTERVAL = 0.10
+local FALLBACK_CONFIRM_WINDOW = 0.30
+local DEBUG_INTERVAL = 0.16
+local POSITION_SAMPLE_MIN_DT = 0.012
+local POSITION_SAMPLE_MAX_DT = 0.25
 
 local state = {
     alive = true,
     enabled = true,
-    heartbeat = nil,
-    successConnection = nil,
+    connection = nil,
+    characterConnection = nil,
     animationConnection = nil,
-    characterAddedConnection = nil,
-    m1StopConnection = nil,
-    noobParryConnection = nil,
-    m1Stopped = false,
-    inputLockUntil = 0,
-    lastAttemptAt = 0,
-    lastInputAcceptedAt = 0,
-    lastParrySuccessAt = 0,
-    lastStatus = "Поиск входящих мячей",
-    lastUpdate = 0,
-    visualCandidate = nil
+    inputConnection = nil,
+    successConnection = nil,
+    noobConnection = nil,
+    m1Connection = nil,
+    blockHandler = nil,
+    handlerButton = nil,
+    handlerMode = "UNRESOLVED",
+    lastHandlerResolve = 0,
+    lastBlockAttempt = 0,
+    pendingFallback = nil,
+    visualCandidate = nil,
+    lastStatus = "Ожидание мяча",
+    lastUiUpdate = 0,
+    radiusVisible = true
 }
 
-local logs = {}
 local ballStates = setmetatable({}, {__mode = "k"})
+local logs = {}
 
 local function log(...)
-    local p = {}
+    local values = {}
 
     for i = 1, select("#", ...) do
-        p[i] = tostring(select(i, ...))
+        values[i] = tostring(select(i, ...))
     end
 
-    local line = table.concat(p, " ")
+    local line = table.concat(values, " ")
     table.insert(logs, line)
+
+    while #logs > 350 do
+        table.remove(logs, 1)
+    end
+
     print(line)
 end
 
@@ -87,8 +81,8 @@ gui.DisplayOrder = 999
 gui.Parent = player:WaitForChild("PlayerGui")
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(245, 171)
-frame.Position = UDim2.new(1, -265, 0, 100)
+frame.Size = UDim2.fromOffset(260, 174)
+frame.Position = UDim2.new(1, -280, 0, 100)
 frame.BackgroundColor3 = Color3.fromRGB(25, 28, 38)
 frame.BorderSizePixel = 0
 frame.Parent = gui
@@ -118,10 +112,9 @@ local function makeButton(text, size, position, color)
     button.BorderSizePixel = 0
     button.Text = text
     button.TextColor3 = Color3.fromRGB(245, 245, 250)
-    button.TextSize = 14
+    button.TextSize = 13
     button.Font = Enum.Font.GothamBold
     button.Parent = frame
-
     Instance.new("UICorner", button).CornerRadius = UDim.new(0, 7)
     return button
 end
@@ -132,7 +125,6 @@ local closeButton = makeButton(
     UDim2.new(1, -35, 0, 5),
     Color3.fromRGB(145, 48, 55)
 )
-
 closeButton.TextSize = 21
 
 local toggleButton = makeButton(
@@ -143,7 +135,7 @@ local toggleButton = makeButton(
 )
 
 local radiusButton = makeButton(
-    "РАДИУС: ВКЛ",
+    "СФЕРА: ВКЛ",
     UDim2.new(1, -24, 0, 29),
     UDim2.fromOffset(12, 80),
     Color3.fromRGB(45, 95, 135)
@@ -161,7 +153,7 @@ statusLabel.TextXAlignment = Enum.TextXAlignment.Left
 statusLabel.Parent = frame
 
 local zoneLabel = Instance.new("TextLabel")
-zoneLabel.Size = UDim2.new(1, -24, 0, 18)
+zoneLabel.Size = UDim2.new(1, -24, 0, 30)
 zoneLabel.Position = UDim2.fromOffset(12, 140)
 zoneLabel.BackgroundTransparency = 1
 zoneLabel.Text = "ЗОНА: ожидание мяча"
@@ -169,26 +161,25 @@ zoneLabel.TextColor3 = Color3.fromRGB(145, 190, 220)
 zoneLabel.TextSize = 10
 zoneLabel.Font = Enum.Font.Gotham
 zoneLabel.TextXAlignment = Enum.TextXAlignment.Left
+zoneLabel.TextYAlignment = Enum.TextYAlignment.Top
 zoneLabel.Parent = frame
 
 local radiusAdornment = Instance.new("SphereHandleAdornment")
-radiusAdornment.Name = "AutoParryRadius"
+radiusAdornment.Name = "AutoParryTriggerSphere"
 radiusAdornment.Adornee = nil
-radiusAdornment.Radius = HIT_RADIUS
+radiusAdornment.Radius = 1
 radiusAdornment.Color3 = Color3.fromRGB(80, 205, 255)
-radiusAdornment.Transparency = 0.28
+radiusAdornment.Transparency = 0.62
 radiusAdornment.AlwaysOnTop = false
 radiusAdornment.ZIndex = 5
 radiusAdornment.CFrame = CFrame.new()
-radiusAdornment.Visible = true
+radiusAdornment.Visible = false
 radiusAdornment.Parent = workspace
-
-state.radiusVisible = true
 
 local function setRadiusVisible(value)
     state.radiusVisible = value
     radiusAdornment.Visible = value and state.visualCandidate ~= nil
-    radiusButton.Text = value and "РАДИУС: ВКЛ" or "РАДИУС: ВЫКЛ"
+    radiusButton.Text = value and "СФЕРА: ВКЛ" or "СФЕРА: ВЫКЛ"
     radiusButton.BackgroundColor3 = value
         and Color3.fromRGB(45, 95, 135)
         or Color3.fromRGB(75, 75, 85)
@@ -202,20 +193,371 @@ end)
 
 local function setEnabled(value)
     state.enabled = value
-    ballStates = setmetatable({}, {__mode = "k"})
 
-    if value then
-        toggleButton.Text = "АВТОБЛОК: ВКЛ"
-        toggleButton.BackgroundColor3 = Color3.fromRGB(35, 135, 85)
-        state.lastStatus = "Поиск входящих мячей"
-    else
-        toggleButton.Text = "АВТОБЛОК: ВЫКЛ"
-        toggleButton.BackgroundColor3 = Color3.fromRGB(145, 65, 65)
-        state.lastStatus = "Автоблок выключен"
+    toggleButton.Text = value and "АВТОБЛОК: ВКЛ" or "АВТОБЛОК: ВЫКЛ"
+    toggleButton.BackgroundColor3 = value
+        and Color3.fromRGB(35, 135, 85)
+        or Color3.fromRGB(145, 65, 65)
+
+    state.lastStatus = value and "Отслеживание мячей" or "Автоблок выключен"
+    statusLabel.Text = state.lastStatus
+
+    log("[AUTO PARRY] Enabled:", value)
+    copyReport()
+end
+
+local function getBlockButton()
+    local playerGui = player:FindFirstChildOfClass("PlayerGui")
+    local hotbar = playerGui and playerGui:FindFirstChild("Hotbar")
+    local button = hotbar and hotbar:FindFirstChild("Block")
+
+    if button and button:IsA("GuiButton") then
+        return button
     end
 
-    statusLabel.Text = state.lastStatus
-    log("[AUTO PARRY] Enabled:", value)
+    return nil
+end
+
+local function getFunctionName(fn)
+    if type(debugInfo) == "function" then
+        local ok, name = pcall(debugInfo, fn, "n")
+        if ok and type(name) == "string" then
+            return name
+        end
+    end
+
+    return ""
+end
+
+local function findNamedUpvalue(callback, wantedName)
+    if type(getUpvalues) == "function" then
+        local ok, values = pcall(getUpvalues, callback)
+
+        if ok and type(values) == "table" then
+            for key, value in pairs(values) do
+                if key == wantedName and type(value) == "function" then
+                    return value
+                end
+
+                if type(value) == "function"
+                    and getFunctionName(value) == wantedName then
+                    return value
+                end
+            end
+        end
+    end
+
+    local getter = debugGetUpvalue or getUpvalue
+
+    if type(getter) == "function" then
+        for index = 1, 40 do
+            local ok, first, second = pcall(getter, callback, index)
+
+            if not ok or (first == nil and second == nil) then
+                break
+            end
+
+            local name
+            local value
+
+            if type(first) == "string" then
+                name = first
+                value = second
+            elseif type(second) == "string" then
+                value = first
+                name = second
+            else
+                value = first
+            end
+
+            if name == wantedName and type(value) == "function" then
+                return value
+            end
+
+            if type(value) == "function"
+                and getFunctionName(value) == wantedName then
+                return value
+            end
+        end
+    end
+
+    return nil
+end
+
+local function resolveGameBlockHandler()
+    local button = getBlockButton()
+
+    if not button then
+        return false
+    end
+
+    if button ~= state.handlerButton then
+        state.handlerButton = button
+        state.blockHandler = nil
+        state.handlerMode = "UNRESOLVED"
+    end
+
+    if state.blockHandler then
+        return true
+    end
+
+    local now = os.clock()
+
+    if now - state.lastHandlerResolve < 1 then
+        return false
+    end
+
+    state.lastHandlerResolve = now
+
+    if type(getConnections) == "function" then
+        local ok, connections = pcall(getConnections, button.Activated)
+
+        if ok and type(connections) == "table" then
+            for _, connection in ipairs(connections) do
+                local callback
+
+                pcall(function()
+                    callback = connection.Function
+                end)
+
+                if type(callback) == "function" then
+                    local handler = findNamedUpvalue(callback, "fn6")
+
+                    if type(handler) == "function" then
+                        state.blockHandler = handler
+                        state.handlerMode = "DIRECT_FN6"
+                        log("[AUTO PARRY] Resolved game fn6 from Block.Activated")
+                        log("[AUTO PARRY] Direct handler returns actual game acceptance")
+                        copyReport()
+                        return true
+                    end
+                end
+            end
+        end
+    end
+
+    if state.handlerMode ~= "FIRESIGNAL_FALLBACK" then
+        state.handlerMode = "FIRESIGNAL_FALLBACK"
+        log("[AUTO PARRY] Direct fn6 extraction unavailable")
+        log("[AUTO PARRY] Using firesignal fallback with animation confirmation")
+        copyReport()
+    end
+
+    return false
+end
+
+local function markPendingAccepted(reason)
+    local pending = state.pendingFallback
+
+    if not pending then
+        return
+    end
+
+    if os.clock() - pending.at <= FALLBACK_CONFIRM_WINDOW + 0.15 then
+        pending.ballState.fired = true
+        pending.ballState.acceptedAt = os.clock()
+
+        log(
+            "[AUTO PARRY] FALLBACK INPUT ACCEPTED",
+            "BALL=", pending.ballName,
+            "CONFIRM=", reason
+        )
+    end
+
+    state.pendingFallback = nil
+    copyReport()
+end
+
+local function attemptGameBlock(ball, ballState)
+    resolveGameBlockHandler()
+
+    if state.blockHandler then
+        local ok, accepted = pcall(state.blockHandler)
+
+        if not ok then
+            log("[AUTO PARRY] Direct fn6 call failed:", accepted)
+            state.blockHandler = nil
+            state.handlerMode = "UNRESOLVED"
+            return "ERROR"
+        end
+
+        if accepted == true then
+            ballState.fired = true
+            ballState.acceptedAt = os.clock()
+            log("[AUTO PARRY] GAME ACCEPTED BLOCK", "BALL=", ball.Name, "METHOD=fn6")
+            state.lastStatus = "Блок принят игрой"
+            copyReport()
+            return "ACCEPTED"
+        end
+
+        if accepted == false then
+            ballState.lastRejectedAt = os.clock()
+            state.lastStatus = "Игра пока отклоняет блок"
+            return "REJECTED"
+        end
+
+        log("[AUTO PARRY] fn6 returned unexpected value:", accepted)
+        return "UNKNOWN"
+    end
+
+    local button = getBlockButton()
+
+    if not button then
+        state.lastStatus = "Кнопка Block не найдена"
+        return "NO_BUTTON"
+    end
+
+    if type(fireSignal) ~= "function" then
+        state.lastStatus = "Нет fn6 и firesignal"
+        return "NO_EXECUTOR_API"
+    end
+
+    local ok, err = pcall(fireSignal, button.Activated)
+
+    if not ok then
+        log("[AUTO PARRY] firesignal failed:", err)
+        return "ERROR"
+    end
+
+    state.pendingFallback = {
+        ballState = ballState,
+        ballName = ball.Name,
+        at = os.clock()
+    }
+
+    state.lastStatus = "Сигнал отправлен, жду подтверждение"
+    log("[AUTO PARRY] Block.Activated signal sent", "BALL=", ball.Name)
+    return "FALLBACK_SENT"
+end
+
+local function readZoomiesVelocity(ball)
+    local zoomies = ball:FindFirstChild("zoomies")
+
+    if not zoomies then
+        return nil
+    end
+
+    local ok, velocity = pcall(function()
+        return zoomies.VectorVelocity
+    end)
+
+    if ok and typeof(velocity) == "Vector3" then
+        return velocity
+    end
+
+    return nil
+end
+
+local function getBallVelocity(ball, ballState, now)
+    local position = ball.Position
+    local zoomiesVelocity = readZoomiesVelocity(ball)
+
+    local observedVelocity = nil
+
+    if ballState.lastPosition and ballState.lastPositionAt then
+        local dt = now - ballState.lastPositionAt
+
+        if dt >= POSITION_SAMPLE_MIN_DT and dt <= POSITION_SAMPLE_MAX_DT then
+            observedVelocity = (position - ballState.lastPosition) / dt
+        end
+    end
+
+    ballState.lastPosition = position
+    ballState.lastPositionAt = now
+
+    if zoomiesVelocity and zoomiesVelocity.Magnitude > 0.5 then
+        return zoomiesVelocity, zoomiesVelocity.Magnitude, "ZOOMIES"
+    end
+
+    if observedVelocity and observedVelocity.Magnitude > 0.5 then
+        return observedVelocity, observedVelocity.Magnitude, "POSITION_DELTA"
+    end
+
+    if zoomiesVelocity then
+        return zoomiesVelocity, zoomiesVelocity.Magnitude, "ZOOMIES_ZERO"
+    end
+
+    return Vector3.zero, 0, "NO_SPEED"
+end
+
+local function getBallState(ball, target, from)
+    local ballState = ballStates[ball]
+
+    if not ballState then
+        ballState = {
+            lastTarget = target,
+            lastFrom = from,
+            lastPosition = nil,
+            lastPositionAt = nil,
+            lastDebug = 0,
+            lastAttempt = 0,
+            lastRejectedAt = 0,
+            fired = false
+        }
+
+        ballStates[ball] = ballState
+        return ballState
+    end
+
+    if target ~= ballState.lastTarget then
+        ballState.fired = false
+        ballState.lastAttempt = 0
+        ballState.lastRejectedAt = 0
+
+        log(
+            "[AUTO PARRY] Target changed; ball rearmed",
+            "BALL=", ball.Name,
+            "FROM=", ballState.lastTarget,
+            "TO=", target
+        )
+    end
+
+    if from ~= ballState.lastFrom
+        and ballState.lastFrom ~= nil
+        and from ~= nil then
+        ballState.fired = false
+        ballState.lastAttempt = 0
+        ballState.lastRejectedAt = 0
+
+        log(
+            "[AUTO PARRY] Sender changed; new flight segment",
+            "BALL=", ball.Name,
+            "FROM=", ballState.lastFrom,
+            "TO=", from
+        )
+    end
+
+    ballState.lastTarget = target
+    ballState.lastFrom = from
+
+    return ballState
+end
+
+local function logBall(ball, target, from, distance, speed, eta, source, alignment, reason, ballState)
+    local now = os.clock()
+
+    if now - ballState.lastDebug < DEBUG_INTERVAL then
+        return
+    end
+
+    ballState.lastDebug = now
+
+    log(
+        "[BALL CHECK]",
+        "BALL=", ball.Name,
+        "TARGET=", target,
+        "FROM=", from,
+        "DIST=", string.format("%.2f", distance),
+        "SPEED=", string.format("%.2f", speed),
+        "SPEED_SOURCE=", source,
+        "ALIGN=", string.format("%.2f", alignment),
+        "ETA=", eta == math.huge and "inf" or string.format("%.3f", eta),
+        "WINDOW=", string.format("%.2f", TRIGGER_TTI),
+        "ZONE_RADIUS=", string.format("%.1f", speed * TRIGGER_TTI),
+        "FIRED=", ballState.fired,
+        "REASON=", reason
+    )
+
     copyReport()
 end
 
@@ -227,34 +569,22 @@ local function stop()
     state.alive = false
     state.enabled = false
 
-    if state.heartbeat then
-        state.heartbeat:Disconnect()
-        state.heartbeat = nil
-    end
+    local connections = {
+        state.connection,
+        state.characterConnection,
+        state.animationConnection,
+        state.inputConnection,
+        state.successConnection,
+        state.noobConnection,
+        state.m1Connection
+    }
 
-    if state.successConnection then
-        state.successConnection:Disconnect()
-        state.successConnection = nil
-    end
-
-    if state.animationConnection then
-        state.animationConnection:Disconnect()
-        state.animationConnection = nil
-    end
-
-    if state.characterAddedConnection then
-        state.characterAddedConnection:Disconnect()
-        state.characterAddedConnection = nil
-    end
-
-    if state.m1StopConnection then
-        state.m1StopConnection:Disconnect()
-        state.m1StopConnection = nil
-    end
-
-    if state.noobParryConnection then
-        state.noobParryConnection:Disconnect()
-        state.noobParryConnection = nil
+    for _, connection in ipairs(connections) do
+        if connection then
+            pcall(function()
+                connection:Disconnect()
+            end)
+        end
     end
 
     if radiusAdornment then
@@ -281,7 +611,13 @@ end)
 
 closeButton.Activated:Connect(stop)
 
-local remotes = RS:FindFirstChild("Remotes")
+state.inputConnection = UserInputService.InputBegan:Connect(function(input, processed)
+    if not processed and input.KeyCode == Enum.KeyCode.X and state.alive then
+        stop()
+    end
+end)
+
+local remotes = ReplicatedStorage:FindFirstChild("Remotes")
 local successRemote = remotes and remotes:FindFirstChild("ParrySuccess")
 
 if successRemote and successRemote:IsA("RemoteEvent") then
@@ -290,17 +626,15 @@ if successRemote and successRemote:IsA("RemoteEvent") then
             return
         end
 
-        local args = table.pack(...)
         local values = {}
+        local args = table.pack(...)
 
         for i = 1, args.n do
             values[i] = tostring(args[i])
         end
 
-        state.lastParrySuccessAt = os.clock()
-        state.inputLockUntil = 0
-        log("[AUTO PARRY] ParrySuccess event received; game input lock cleared")
-        log("[AUTO PARRY] ParrySuccess:", table.concat(values, " | "))
+        log("[AUTO PARRY] ParrySuccess received", table.concat(values, " | "))
+        markPendingAccepted("ParrySuccess")
         copyReport()
     end)
 end
@@ -308,33 +642,22 @@ end
 local noobRemote = remotes and remotes:FindFirstChild("NoobParryHappened")
 
 if noobRemote and noobRemote:IsA("RemoteEvent") then
-    state.noobParryConnection = noobRemote.OnClientEvent:Connect(function(...)
-        if not state.alive then
-            return
+    state.noobConnection = noobRemote.OnClientEvent:Connect(function()
+        if state.alive then
+            log("[AUTO PARRY] NoobParryHappened received; game parry lock reset")
+            copyReport()
         end
-
-        log("[AUTO PARRY] NoobParryHappened received; game unlocks in 0.11s")
-
-        task.delay(0.11, function()
-            if state.alive then
-                state.inputLockUntil = 0
-                log("[AUTO PARRY] Game input lock cleared by NoobParryHappened")
-                copyReport()
-            end
-        end)
     end)
 end
 
 local m1StopRemote = remotes and remotes:FindFirstChild("M1Stop")
 
 if m1StopRemote and m1StopRemote:IsA("BindableEvent") then
-    state.m1StopConnection = m1StopRemote.Event:Connect(function(value)
-        state.m1Stopped = value == true
-
-        if state.m1Stopped then
-            log("[AUTO PARRY] Game input gate: M1Stop active")
+    state.m1Connection = m1StopRemote.Event:Connect(function(value)
+        if value == true then
+            log("[AUTO PARRY] Game M1Stop gate active")
         else
-            log("[AUTO PARRY] Game input gate: M1Stop cleared")
+            log("[AUTO PARRY] Game M1Stop gate cleared")
         end
 
         copyReport()
@@ -360,28 +683,21 @@ local function bindCharacter(character)
     end
 
     state.animationConnection = animator.AnimationPlayed:Connect(function(track)
-        local isParryTrack =
+        local parryAnimation =
             track:GetAttribute("Parry") == true
             or track:GetAttribute("GrabParry") == true
 
-        if not isParryTrack then
+        if not parryAnimation then
             return
         end
 
-        local now = os.clock()
-
-        if now - state.lastAttemptAt <= 0.25 then
-            state.lastInputAcceptedAt = now
-            state.inputLockUntil = math.max(state.inputLockUntil, now + 1.5)
-
-            log("[AUTO PARRY] GAME ACCEPTED INPUT: Parry animation started")
-            log("[AUTO PARRY] Internal game lock estimated: 1.5s unless server reset arrives")
-            copyReport()
-        end
+        log("[AUTO PARRY] Local parry animation observed")
+        markPendingAccepted("ParryAnimation")
+        copyReport()
     end)
 end
 
-state.characterAddedConnection = player.CharacterAdded:Connect(function(character)
+state.characterConnection = player.CharacterAdded:Connect(function(character)
     task.spawn(bindCharacter, character)
 end)
 
@@ -389,784 +705,258 @@ if player.Character then
     task.spawn(bindCharacter, player.Character)
 end
 
-local function getBlockButton()
-    local pg = player:FindFirstChildOfClass("PlayerGui")
-    local hotbar = pg and pg:FindFirstChild("Hotbar")
-    local button = hotbar and hotbar:FindFirstChild("Block")
-
-    if button and button:IsA("GuiButton") then
-        return button
-    end
-
-    return nil
-end
-
-local function updateDistanceTrend(st, now, distance)
-    st.distanceHistory = st.distanceHistory or {}
-
-    if not st.lastDistanceHistoryTime
-        or now - st.lastDistanceHistoryTime >= DISTANCE_HISTORY_INTERVAL then
-
-        local history = st.distanceHistory
-
-        table.insert(history, {
-            time = now,
-            distance = distance
-        })
-
-        st.lastDistanceHistoryTime = now
-
-        while #history > DISTANCE_HISTORY_MAX_SAMPLES do
-            table.remove(history, 1)
-        end
-
-        while #history > 2
-            and now - history[1].time > DISTANCE_HISTORY_WINDOW do
-            table.remove(history, 1)
-        end
-
-        local count = #history
-
-        if count >= TREND_REQUIRED_SAMPLES then
-            local meanTime = 0
-            local meanDistance = 0
-
-            for _, sample in ipairs(history) do
-                meanTime = meanTime + sample.time
-                meanDistance = meanDistance + sample.distance
-            end
-
-            meanTime = meanTime / count
-            meanDistance = meanDistance / count
-
-            local covariance = 0
-            local timeVariance = 0
-
-            for _, sample in ipairs(history) do
-                local timeOffset = sample.time - meanTime
-                covariance = covariance
-                    + timeOffset * (sample.distance - meanDistance)
-                timeVariance = timeVariance + timeOffset * timeOffset
-            end
-
-            if timeVariance > 0 then
-                local measuredClosing = math.clamp(
-                    -covariance / timeVariance,
-                    -400,
-                    400
-                )
-
-                st.distanceTrendRaw = measuredClosing
-
-                if measuredClosing > MIN_CLOSING_SPEED then
-                    local previousClosing = st.distanceClosing or 0
-
-                    if previousClosing > 0 then
-                        st.distanceClosing = previousClosing
-                            + (measuredClosing - previousClosing)
-                                * TREND_SMOOTHING
-                    else
-                        st.distanceClosing = measuredClosing
-                    end
-
-                    st.distanceClosingSamples = count
-                    st.distanceNonClosingSince = nil
-                elseif measuredClosing > -MIN_CLOSING_SPEED then
-                    st.distanceClosing = (st.distanceClosing or 0) * 0.85
-                    st.distanceClosingSamples = count
-                    st.distanceNonClosingSince = nil
-                else
-                    st.distanceNonClosingSince =
-                        st.distanceNonClosingSince or now
-                    st.distanceClosing = (st.distanceClosing or 0) * 0.75
-
-                    if now - st.distanceNonClosingSince
-                        > DISTANCE_HISTORY_WINDOW then
-                        st.distanceClosing = 0
-                        st.distanceClosingSamples = 0
-                    else
-                        st.distanceClosingSamples = count
-                    end
-                end
-            end
-        else
-            st.distanceClosingSamples = count
-        end
-    end
-end
-
-local function predict(ball, root, st, now)
-    local relative = ball.Position - root.Position
-    local distance = relative.Magnitude
-
-    if distance <= 0 then return nil end
-
-    local velocity =
-        ball.AssemblyLinearVelocity - root.AssemblyLinearVelocity
-
-    if not st.sampleVelocity then
-        st.sampleVelocity = velocity
-        st.sampleTime = now
-        st.sampleDistance = distance
-        st.acceleration = Vector3.zero
-        st.accelerationSamples = 0
-    elseif now - st.sampleTime >= ACCEL_SAMPLE_INTERVAL then
-        local dt = now - st.sampleTime
-
-        if dt > 0 then
-            local previousVelocity = st.sampleVelocity
-            local previousSpeed = previousVelocity.Magnitude
-            local currentSpeed = velocity.Magnitude
-            local directionDot = 1
-
-            if previousSpeed > 1 and currentSpeed > 1 then
-                directionDot = previousVelocity.Unit:Dot(velocity.Unit)
-            end
-
-            local speedDropped =
-                previousSpeed > 25
-                and currentSpeed < previousSpeed * SPEED_DROP_RESET_RATIO
-
-            local speedJumped =
-                previousSpeed > 25
-                and currentSpeed > previousSpeed * SPEED_RISE_RESET_RATIO
-
-            local directionChanged =
-                previousSpeed > 25
-                and currentSpeed > 25
-                and directionDot < VELOCITY_DIRECTION_RESET_DOT
-
-            local discontinuity =
-                speedDropped or speedJumped or directionChanged
-
-            local measuredAcceleration =
-                (velocity - previousVelocity) / dt
-            local measuredMagnitude = measuredAcceleration.Magnitude
-
-            if measuredMagnitude > MAX_ACCELERATION then
-                measuredAcceleration =
-                    measuredAcceleration.Unit * MAX_ACCELERATION
-                measuredMagnitude = MAX_ACCELERATION
-            end
-
-            if discontinuity then
-                st.acceleration = Vector3.zero
-                st.accelerationSamples = 0
-            else
-                st.acceleration =
-                    (st.acceleration or Vector3.zero):Lerp(
-                        measuredAcceleration,
-                        ACCEL_SMOOTHING
-                    )
-
-                if measuredMagnitude >= ACCEL_MIN_MAGNITUDE then
-                    st.accelerationSamples =
-                        (st.accelerationSamples or 0) + 1
-                else
-                    st.accelerationSamples = 0
-                end
-            end
-        end
-
-        st.sampleVelocity = velocity
-        st.sampleDistance = distance
-        st.sampleTime = now
-    end
-
-    updateDistanceTrend(st, now, distance)
-
-    local acceleration = st.acceleration or Vector3.zero
-    local accelerationMagnitude = acceleration.Magnitude
-    local speed = velocity.Magnitude
-    local closing = -relative.Unit:Dot(velocity)
-    local centerETA = closing > 0 and distance / closing or math.huge
-    local missDistance = distance
-
-    local trajectoryContact = math.huge
-    local contactSource = "NO_INBOUND_INTERSECTION"
-
-    if distance <= HIT_RADIUS then
-        if closing > MIN_CLOSING_SPEED then
-            trajectoryContact = 0
-            contactSource = "INSIDE_RADIUS"
-        else
-            contactSource = "INSIDE_NOT_APPROACHING"
-        end
-    end
-
-    local wasOutside = distance > HIT_RADIUS
-    local previousTime = 0
-    local previousDistance = distance
-    local steps = math.ceil(PREDICTION_HORIZON / PREDICTION_STEP)
-
-    for stepIndex = 1, steps do
-        local t = math.min(stepIndex * PREDICTION_STEP, PREDICTION_HORIZON)
-        local predictedPosition =
-            relative + velocity * t + acceleration * (0.5 * t * t)
-        local predictedDistance = predictedPosition.Magnitude
-
-        if predictedDistance < missDistance then
-            missDistance = predictedDistance
-        end
-
-        if predictedDistance > HIT_RADIUS then
-            wasOutside = true
-        elseif wasOutside and trajectoryContact == math.huge then
-            local low = previousTime
-            local high = t
-
-            for _ = 1, 9 do
-                local middle = (low + high) * 0.5
-                local middlePosition =
-                    relative
-                    + velocity * middle
-                    + acceleration * (0.5 * middle * middle)
-
-                if middlePosition.Magnitude <= HIT_RADIUS then
-                    high = middle
-                else
-                    low = middle
-                end
-            end
-
-            trajectoryContact = high
-            contactSource = "TRAJECTORY"
-        end
-
-        previousTime = t
-        previousDistance = predictedDistance
-    end
-
-    local distanceTrendContact = math.huge
-
-    if (st.distanceClosingSamples or 0) >= TREND_REQUIRED_SAMPLES
-        and (st.distanceClosing or 0) > MIN_CLOSING_SPEED
-        and (st.distanceTrendRaw or 0) > -MIN_CLOSING_SPEED then
-        distanceTrendContact =
-            math.max(0, distance - HIT_RADIUS) / st.distanceClosing
-    end
-
-    return {
-        distance = distance,
-        speed = speed,
-        closing = closing,
-        centerETA = centerETA,
-        miss = missDistance,
-        contact = trajectoryContact,
-        trajectoryContact = trajectoryContact,
-        distanceTrendContact = distanceTrendContact,
-        acceleration = accelerationMagnitude,
-        accelerationSamples = st.accelerationSamples or 0,
-        distanceClosing = st.distanceClosing or 0,
-        distanceClosingSamples = st.distanceClosingSamples or 0,
-        distanceTrendRaw = st.distanceTrendRaw or 0,
-        contactSource = contactSource,
-        relative = relative,
-        relativeVelocity = velocity,
-        relativeAcceleration = acceleration
-    }
-end
-
-local function getDynamicTriggerRadius(info, effectiveContactLimit)
-    local radialAcceleration = 0
-
-    if info.relative and info.relative.Magnitude > 0
-        and info.relativeAcceleration then
-        radialAcceleration =
-            -info.relative.Unit:Dot(info.relativeAcceleration)
-    end
-
-    local velocityApproach =
-        info.closing * effectiveContactLimit
-        + 0.5 * radialAcceleration
-            * effectiveContactLimit * effectiveContactLimit
-
-    local trendApproach = 0
-
-    if info.distanceTrendRaw > MIN_CLOSING_SPEED then
-        trendApproach =
-            info.distanceClosing * effectiveContactLimit
-    end
-
-    local projectedApproach = math.max(
-        0,
-        velocityApproach,
-        trendApproach
-    )
-
-    return math.clamp(
-        HIT_RADIUS + projectedApproach,
-        HIT_RADIUS,
-        MAX_VISUAL_RADIUS
-    )
-end
-
-local function debugCandidate(ball, info, target, from, reason, st, now)
-    if now - (st.lastDebug or 0) < DEBUG_INTERVAL then
-        return
-    end
-
-    st.lastDebug = now
-
-    log(
-        "[BALL CHECK]",
-        "BALL=", ball.Name,
-        "TARGET=", target,
-        "FROM=", from,
-        "DIST=", string.format("%.2f", info.distance),
-        "SPEED=", string.format("%.2f", info.speed),
-        "ACCEL=", string.format("%.2f", info.acceleration),
-        "ACCEL_STABLE=", info.accelerationSamples,
-        "DIST_CLOSING=", string.format("%.2f", info.distanceClosing),
-        "TREND_RAW=", string.format("%.2f", info.distanceTrendRaw),
-        "TREND_SAMPLES=", info.distanceClosingSamples,
-        "SOURCE=", info.contactSource,
-        "CENTER_ETA=", string.format("%.3f", info.centerETA),
-        "CONTACT=", string.format("%.3f", info.contact),
-        "TRAJ_CONTACT=", info.trajectoryContact == math.huge and "inf" or string.format("%.3f", info.trajectoryContact),
-        "TREND_CONTACT=", info.distanceTrendContact == math.huge and "inf" or string.format("%.3f", info.distanceTrendContact),
-        "LIMIT=", string.format("%.3f", math.clamp(
-            CONTACT_LIMIT * (info.speed / SPEED_FOR_FULL_CONTACT_LIMIT),
-            MIN_CONTACT_LIMIT,
-            CONTACT_LIMIT
-        )),
-        "MISS=", string.format("%.2f", info.miss),
-        "REASON=", reason
-    )
-
-    copyReport()
-end
-
-local function processBall(ball, root, now)
-    if not ball:IsA("BasePart") then
-        return
-    end
-
-    if ball:GetAttribute("realBall") ~= true then
-        return
-    end
-
-    local target = ball:GetAttribute("target")
-    local from = ball:GetAttribute("from")
-
-    local st = ballStates[ball]
-
-    if not st then
-        st = {
-            fired = false,
-            lastTarget = target,
-            lastFrom = from,
-            awayTargetSince = nil,
-            awaySince = nil,
-            lastDebug = 0
-        }
-
-        ballStates[ball] = st
-    end
-
-    local targetChanged = st.predictTarget ~= target
-    local fromChanged = st.predictFrom ~= from
-
-    if targetChanged then
-        st.lastTargetChangeAt = now
-    end
-
-    if fromChanged then
-        st.lastFromChangeAt = now
-    end
-
-    st.predictFrom = from
-    st.predictTarget = target
-
-    local info = predict(ball, root, st, now)
-
-    if not info or info.distance > MAX_DISTANCE then
-        return
-    end
-
-    local effectiveContactLimit = math.clamp(
-        CONTACT_LIMIT * (info.speed / SPEED_FOR_FULL_CONTACT_LIMIT),
-        MIN_CONTACT_LIMIT,
-        CONTACT_LIMIT
-    )
-
-    if target == player.Name
-        and info.distanceTrendContact < info.contact
-        and info.distanceTrendRaw > MIN_CLOSING_SPEED
-        and info.distanceClosingSamples >= TREND_REQUIRED_SAMPLES then
-        info.contact = info.distanceTrendContact
-        info.contactSource = "TARGET_DISTANCE_TREND"
-    end
-
-    if not st.fired then
-        local priority = target == player.Name and 0 or 1
-        local visualScore = info.contact < math.huge
-            and info.contact
-            or info.distance / math.max(info.speed, 1)
-        local current = state.visualCandidate
-
-        if not current
-            or priority < current.priority
-            or (priority == current.priority and visualScore < current.score) then
-            state.visualCandidate = {
-                priority = priority,
-                score = visualScore,
-                radius = getDynamicTriggerRadius(info, effectiveContactLimit),
-                miss = info.miss,
-                ball = ball.Name,
-                target = target,
-                contact = info.contact,
-                limit = effectiveContactLimit,
-                willIntersect = info.contact < math.huge,
-                triggering =
-                    target == player.Name
-                    and info.contact <= effectiveContactLimit
-            }
-        end
-    end
-
-    if st.fired then
-        if target ~= player.Name then
-            st.awayTargetSince = st.awayTargetSince or now
-
-            if now - st.awayTargetSince >= REARM_DELAY then
-                st.seenAwayTarget = true
-            end
-        else
-            st.awayTargetSince = nil
-
-            local returnedToMe =
-                st.seenAwayTarget and from ~= player.Name
-
-            local newSender =
-                st.lastTarget == player.Name
-                and st.lastFrom ~= from
-                and from ~= nil
-                and from ~= player.Name
-
-            if returnedToMe or newSender then
-                st.fired = false
-                st.seenAwayTarget = false
-                st.triggerDistance = nil
-                st.postTriggerMaxDistance = nil
-                st.sawPostTriggerSeparation = false
-
-                log("[AUTO PARRY] New incoming segment:", ball.Name)
-            else
-                st.postTriggerMaxDistance = math.max(
-                    st.postTriggerMaxDistance or info.distance,
-                    info.distance
-                )
-
-                if st.triggerDistance
-                    and st.postTriggerMaxDistance
-                        >= st.triggerDistance + REARM_DISTANCE_GAIN then
-                    st.sawPostTriggerSeparation = true
-                end
-
-                local returnedAfterClearSeparation =
-                    st.sawPostTriggerSeparation
-                    and info.distance
-                        <= st.postTriggerMaxDistance - REARM_RETURN_DISTANCE
-                    and (st.distanceClosing or 0) > MIN_CLOSING_SPEED
-                    and (st.distanceTrendRaw or 0) > -MIN_CLOSING_SPEED
-
-                if returnedAfterClearSeparation then
-                    st.fired = false
-                    st.triggerDistance = nil
-                    st.postTriggerMaxDistance = nil
-                    st.sawPostTriggerSeparation = false
-
-                    log("[AUTO PARRY] Ball returned after clear separation:", ball.Name)
-                end
-            end
-        end
-    end
-
-    st.lastTarget = target
-    st.lastFrom = from
-
-    if st.fired then
-        return
-    end
-
-    if target ~= player.Name then
-        return
-    end
-
-    if state.m1Stopped then
-        debugCandidate(ball, info, target, from, "GAME_M1STOP_ACTIVE", st, now)
-        return
-    end
-
-    if now < state.inputLockUntil then
-        debugCandidate(
-            ball,
-            info,
-            target,
-            from,
-            "GAME_INPUT_LOCK_" .. string.format("%.2f", state.inputLockUntil - now),
-            st,
-            now
-        )
-        return
-    end
-
-    local character = player.Character
-
-    if character and character:GetAttribute("Stunned") then
-        debugCandidate(ball, info, target, from, "GAME_CHARACTER_STUNNED", st, now)
-        return
-    end
-
-    if character and character:GetAttribute("DoNotParry") then
-        debugCandidate(ball, info, target, from, "GAME_DONOT_PARRY", st, now)
-        return
-    end
-
-    if player:GetAttribute("CurrentlyEquippedSword") == "COAL" then
-        debugCandidate(ball, info, target, from, "GAME_COAL_SWORD", st, now)
-        return
-    end
-
-    if player:GetAttribute("LobbyParry")
-        and player:GetAttribute("InLobbyParryCooldown") then
-        debugCandidate(ball, info, target, from, "GAME_LOBBY_COOLDOWN", st, now)
-        return
-    end
-
-    if info.speed < MIN_CLOSING_SPEED and info.distance > HIT_RADIUS then
-        debugCandidate(ball, info, target, from, "SPEED_TOO_LOW", st, now)
-        return
-    end
-
-    if info.contact == math.huge then
-        debugCandidate(ball, info, target, from, "NO_PREDICTED_INTERSECTION", st, now)
-        return
-    end
-
-    if info.contact > effectiveContactLimit then
-        debugCandidate(
-            ball,
-            info,
-            target,
-            from,
-            "CONTACT_TOO_LATE_LIMIT_" .. string.format("%.3f", effectiveContactLimit),
-            st,
-            now
-        )
-        return
-    end
-
-    local button = getBlockButton()
-
-    if not button then
-        state.lastStatus = "Кнопка блока не найдена"
-        return
-    end
-
-    if type(fireSignal) ~= "function" then
-        state.lastStatus = "firesignal недоступен"
-        return
-    end
-
-    st.fired = true
-    st.triggerDistance = info.distance
-    st.postTriggerMaxDistance = info.distance
-    st.sawPostTriggerSeparation = false
-    st.seenAwayTarget = false
-
-    state.lastStatus = string.format(
-        "Блок · %.3f сек",
-        info.contact
-    )
-
-    log(
-        "[AUTO PARRY] TRIGGER",
-        "BALL=", ball.Name,
-        "FROM=", from,
-        "TARGET=", target,
-        "DIST=", string.format("%.2f", info.distance),
-        "SPEED=", string.format("%.2f", info.speed),
-        "ACCEL=", string.format("%.2f", info.acceleration),
-        "ACCEL_STABLE=", info.accelerationSamples,
-        "DIST_CLOSING=", string.format("%.2f", info.distanceClosing),
-        "TREND_RAW=", string.format("%.2f", info.distanceTrendRaw),
-        "TREND_SAMPLES=", info.distanceClosingSamples,
-        "SOURCE=", info.contactSource,
-        "CENTER_ETA=", string.format("%.3f", info.centerETA),
-        "CONTACT=", string.format("%.3f", info.contact),
-        "TRAJ_CONTACT=", info.trajectoryContact == math.huge and "inf" or string.format("%.3f", info.trajectoryContact),
-        "TREND_CONTACT=", info.distanceTrendContact == math.huge and "inf" or string.format("%.3f", info.distanceTrendContact),
-        "LIMIT=", string.format("%.3f", effectiveContactLimit),
-        "MISS=", string.format("%.2f", info.miss)
-    )
-
-    local character = player.Character
-    local before = character and character:GetAttribute("ParryTime")
-    local attemptAt = os.clock()
-    state.lastAttemptAt = attemptAt
-    state.lastInputAcceptedAt = 0
-
-    local ok, err = pcall(fireSignal, button.Activated)
-
-    if ok then
-        log("[AUTO PARRY] Block Activated fired")
-    else
-        st.fired = false
-        st.triggerDistance = nil
-        st.postTriggerMaxDistance = nil
-        st.sawPostTriggerSeparation = false
-        log("[AUTO PARRY] Activation error:", err)
-    end
-
-    task.delay(0.12, function()
-        if not state.alive then
-            return
-        end
-
-        local currentCharacter = player.Character
-        local after = currentCharacter and currentCharacter:GetAttribute("ParryTime")
-
-        log(
-            "[AUTO PARRY] ParryTime",
-            "BEFORE=", before,
-            "AFTER=", after
-        )
-
-        local acceptedAnimation =
-            state.lastInputAcceptedAt >= attemptAt
-
-        local serverAcknowledged =
-            state.lastParrySuccessAt >= attemptAt
-
-        if acceptedAnimation then
-            log("[AUTO PARRY] INPUT ACCEPTED by game controller")
-        elseif serverAcknowledged then
-            log("[AUTO PARRY] INPUT CONFIRMED by ParrySuccess event")
-        else
-            log("[AUTO PARRY] WARNING: Button signal fired, but no Parry animation or ParrySuccess confirmation was observed")
-        end
-
-        copyReport()
-    end)
-
-    copyReport()
-end
-
-log("[AUTO PARRY] Started")
-log("[AUTO PARRY] Contact-time detection enabled")
-log("[AUTO PARRY] Ball checked every Heartbeat")
-log("[AUTO PARRY] Tracking every real ball regardless of target")
-log("[AUTO PARRY] Motion history survives target and sender changes")
-log("[AUTO PARRY] Curved-path trajectory prediction enabled")
-log("[AUTO PARRY] Targeted distance trend can advance curved-path contact timing")
-log("[AUTO PARRY] Block requires target match and inbound distance trend or path intersection")
-log("[AUTO PARRY] Physical hit radius:", HIT_RADIUS)
-log("[AUTO PARRY] Dynamic visualization radius capped at:", MAX_VISUAL_RADIUS)
-log("[AUTO PARRY] Contact inside hit radius bypasses closing-speed rejection")
-log("[AUTO PARRY] Maximum contact limit:", CONTACT_LIMIT)
-log("[AUTO PARRY] Adaptive contact timing enabled")
-log("[AUTO PARRY] Minimum contact limit:", MIN_CONTACT_LIMIT)
-log("[AUTO PARRY] Full contact limit at speed:", SPEED_FOR_FULL_CONTACT_LIMIT)
-log("[AUTO PARRY] Hit radius:", HIT_RADIUS)
-log("[AUTO PARRY] Explicit target required")
-log("[AUTO PARRY] Press X to stop")
-
-copyReport()
-
-state.heartbeat = RunService.Heartbeat:Connect(function()
+local function processFrame()
     if not state.alive then
         return
     end
 
     local now = os.clock()
 
-    if now - state.lastUpdate >= 0.2 then
-        state.lastUpdate = now
-        statusLabel.Text = state.enabled and state.lastStatus or "Автоблок выключен"
+    if state.pendingFallback
+        and now - state.pendingFallback.at > FALLBACK_CONFIRM_WINDOW then
+        log(
+            "[AUTO PARRY] Fallback signal was not confirmed",
+            "BALL=", state.pendingFallback.ballName
+        )
+        state.pendingFallback = nil
+        copyReport()
     end
 
     local character = player.Character
     local root = character and character:FindFirstChild("HumanoidRootPart")
+    local ballsFolder = workspace:FindFirstChild("Balls")
 
     state.visualCandidate = nil
-    radiusAdornment.Radius = HIT_RADIUS
-    radiusAdornment.Color3 = Color3.fromRGB(80, 205, 255)
-    radiusAdornment.Adornee =
-        state.radiusVisible and root or nil
-    radiusAdornment.Visible =
-        state.radiusVisible and root ~= nil
+
+    if not root or not ballsFolder then
+        radiusAdornment.Visible = false
+        zoneLabel.Text = "ЗОНА: ожидание персонажа / мяча"
+        state.lastStatus = "Ожидание персонажа / мяча"
+        return
+    end
 
     if not state.enabled then
+        radiusAdornment.Visible = false
         zoneLabel.Text = "TRACK: выключен"
         return
     end
 
-    local ballsFolder = workspace:FindFirstChild("Balls")
-
-    if not root or not ballsFolder then
-        state.lastStatus = "Ожидание персонажа / мяча"
-        zoneLabel.Text = "TRACK: ожидание персонажа / мяча"
-        return
-    end
-
     local trackedCount = 0
+    local visualCandidate = nil
+    local actionCandidate = nil
 
     for _, ball in ipairs(ballsFolder:GetChildren()) do
-        if ball:IsA("BasePart")
-            and ball:GetAttribute("realBall") == true then
+        if ball:IsA("BasePart") and ball:GetAttribute("realBall") == true then
             trackedCount = trackedCount + 1
-        end
 
-        local ok, err = pcall(processBall, ball, root, now)
+            local target = ball:GetAttribute("target")
+            local from = ball:GetAttribute("from")
+            local ballState = getBallState(ball, target, from)
 
-        if not ok then
-            log("[AUTO PARRY] Detection error:", err)
+            local velocity, speed, speedSource =
+                getBallVelocity(ball, ballState, now)
+
+            local offset = ball.Position - root.Position
+            local distance = offset.Magnitude
+            local eta = speed > 0 and distance / speed or math.huge
+
+            local alignment = 0
+
+            if speed > 0.5 and distance > 0.001 then
+                alignment = velocity.Unit:Dot(-offset.Unit)
+            end
+
+            if speed > 0.5 then
+                local priority = target == player.Name and 0 or 1
+                local current = visualCandidate
+
+                if not current
+                    or priority < current.priority
+                    or (priority == current.priority and eta < current.eta) then
+                    visualCandidate = {
+                        priority = priority,
+                        ball = ball.Name,
+                        target = target,
+                        distance = distance,
+                        speed = speed,
+                        speedSource = speedSource,
+                        eta = eta,
+                        radius = speed * TRIGGER_TTI,
+                        alignment = alignment,
+                        triggering =
+                            target == player.Name
+                            and eta <= TRIGGER_TTI
+                    }
+                end
+            end
+
+            if target == player.Name and not ballState.fired and speed > 0.5 then
+                local reason
+
+                if eta <= TRIGGER_TTI then
+                    reason = "INSIDE_TTI_WINDOW"
+
+                    if not actionCandidate or eta < actionCandidate.eta then
+                        actionCandidate = {
+                            ball = ball,
+                            ballState = ballState,
+                            eta = eta,
+                            distance = distance,
+                            speed = speed,
+                            speedSource = speedSource,
+                            alignment = alignment,
+                            from = from
+                        }
+                    end
+                else
+                    reason = "WAITING_FOR_TTI"
+                end
+
+                logBall(
+                    ball,
+                    target,
+                    from,
+                    distance,
+                    speed,
+                    eta,
+                    speedSource,
+                    alignment,
+                    reason,
+                    ballState
+                )
+            elseif target == player.Name and speed <= 0.5 then
+                logBall(
+                    ball,
+                    target,
+                    from,
+                    distance,
+                    speed,
+                    math.huge,
+                    speedSource,
+                    alignment,
+                    "NO_VALID_SPEED",
+                    ballState
+                )
+            end
         end
     end
 
-    local visual = state.visualCandidate
+    state.visualCandidate = visualCandidate
 
-    if visual then
-        radiusAdornment.Radius = visual.radius
-        radiusAdornment.Color3 = visual.triggering
-            and Color3.fromRGB(255, 190, 75)
+    if visualCandidate and state.radiusVisible then
+        radiusAdornment.Adornee = root
+        radiusAdornment.CFrame = CFrame.new()
+        radiusAdornment.Radius = math.max(1, visualCandidate.radius)
+        radiusAdornment.Visible = true
+        radiusAdornment.Color3 = visualCandidate.triggering
+            and Color3.fromRGB(255, 175, 70)
             or Color3.fromRGB(80, 205, 255)
 
         local targetLabel =
-            visual.target == player.Name and "YOU" or "OTHER"
+            visualCandidate.target == player.Name and "YOU" or "OTHER"
 
-        if visual.willIntersect then
-            zoneLabel.Text = string.format(
-                "T:%d | %s %s | R %.1f | %.2f/%.2f",
-                trackedCount,
-                visual.ball,
-                targetLabel,
-                visual.radius,
-                visual.contact,
-                visual.limit
-            )
-        else
-            zoneLabel.Text = string.format(
-                "T:%d | %s %s | R %.1f | MISS %.1f",
-                trackedCount,
-                visual.ball,
-                targetLabel,
-                visual.radius,
-                visual.miss
-            )
-        end
+        zoneLabel.Text = string.format(
+            "T:%d | %s %s\nETA %.2f / %.2f | SPEED %.0f | R %.1f",
+            trackedCount,
+            visualCandidate.ball,
+            targetLabel,
+            visualCandidate.eta,
+            TRIGGER_TTI,
+            visualCandidate.speed,
+            visualCandidate.radius
+        )
 
-        zoneLabel.TextColor3 = visual.triggering
+        zoneLabel.TextColor3 = visualCandidate.triggering
             and Color3.fromRGB(255, 190, 75)
             or Color3.fromRGB(145, 190, 220)
     else
-        radiusAdornment.Radius = HIT_RADIUS
-        zoneLabel.Text = string.format(
-            "T:%d | tracking all balls",
-            trackedCount
-        )
+        radiusAdornment.Adornee = nil
+        radiusAdornment.Visible = false
+        zoneLabel.Text = string.format("T:%d | tracking all real balls", trackedCount)
         zoneLabel.TextColor3 = Color3.fromRGB(145, 160, 180)
+    end
+
+    if actionCandidate and now - state.lastBlockAttempt >= RETRY_INTERVAL then
+        if not state.pendingFallback then
+            state.lastBlockAttempt = now
+
+            log(
+                "[AUTO PARRY] TTI TRIGGER",
+                "BALL=", actionCandidate.ball.Name,
+                "FROM=", actionCandidate.from,
+                "DIST=", string.format("%.2f", actionCandidate.distance),
+                "SPEED=", string.format("%.2f", actionCandidate.speed),
+                "SPEED_SOURCE=", actionCandidate.speedSource,
+                "ALIGN=", string.format("%.2f", actionCandidate.alignment),
+                "ETA=", string.format("%.3f", actionCandidate.eta),
+                "WINDOW=", string.format("%.2f", TRIGGER_TTI)
+            )
+
+            local result = attemptGameBlock(
+                actionCandidate.ball,
+                actionCandidate.ballState
+            )
+
+            if result == "REJECTED" then
+                if now - (state.lastRejectLog or 0) >= 0.35 then
+                    state.lastRejectLog = now
+                    log(
+                        "[AUTO PARRY] Game rejected fn6; retry remains armed",
+                        "BALL=", actionCandidate.ball.Name
+                    )
+                    copyReport()
+                end
+            elseif result == "NO_BUTTON"
+                or result == "NO_EXECUTOR_API"
+                or result == "ERROR" then
+                copyReport()
+            end
+        end
+    end
+
+    if now - state.lastUiUpdate >= 0.15 then
+        state.lastUiUpdate = now
+
+        if actionCandidate then
+            state.lastStatus = string.format(
+                "Входящий мяч · ETA %.3f",
+                actionCandidate.eta
+            )
+        elseif not visualCandidate then
+            state.lastStatus = "Отслеживание всех мячей"
+        elseif visualCandidate.target ~= player.Name then
+            state.lastStatus = "Ближайший мяч пока не нацелен на тебя"
+        else
+            state.lastStatus = string.format(
+                "Цель подтверждена · ETA %.3f",
+                visualCandidate.eta
+            )
+        end
+
+        statusLabel.Text = state.lastStatus
+    end
+end
+
+log("[AUTO PARRY] Started")
+log("[AUTO PARRY] Tracking every realBall in workspace.Balls")
+log("[AUTO PARRY] Block condition: target == LocalPlayer.Name")
+log("[AUTO PARRY] Primary velocity: ball.zoomies.VectorVelocity")
+log("[AUTO PARRY] Fallback velocity: measured Position delta")
+log("[AUTO PARRY] Trigger condition: Distance / Speed <= ", TRIGGER_TTI)
+log("[AUTO PARRY] Sphere radius: Speed * ", TRIGGER_TTI)
+log("[AUTO PARRY] No fixed hit radius, acceleration extrapolation or radius cap")
+log("[AUTO PARRY] Executor path: targeted Block.Activated fn6 upvalue extraction")
+log("[AUTO PARRY] Game rejection does not consume the ball; retry stays armed")
+log("[AUTO PARRY] Loop: RunService.PreSimulation")
+log("[AUTO PARRY] Press X or close the GUI to stop")
+
+copyReport()
+
+state.connection = RunService.PreSimulation:Connect(function()
+    local ok, err = pcall(processFrame)
+
+    if not ok then
+        log("[AUTO PARRY] Frame error:", err)
+        copyReport()
     end
 end)
