@@ -39,6 +39,15 @@ local state = {
     enabled = true,
     heartbeat = nil,
     successConnection = nil,
+    animationConnection = nil,
+    characterAddedConnection = nil,
+    m1StopConnection = nil,
+    noobParryConnection = nil,
+    m1Stopped = false,
+    inputLockUntil = 0,
+    lastAttemptAt = 0,
+    lastInputAcceptedAt = 0,
+    lastParrySuccessAt = 0,
     lastStatus = "Поиск входящих мячей",
     lastUpdate = 0
 }
@@ -175,6 +184,26 @@ local function stop()
         state.successConnection = nil
     end
 
+    if state.animationConnection then
+        state.animationConnection:Disconnect()
+        state.animationConnection = nil
+    end
+
+    if state.characterAddedConnection then
+        state.characterAddedConnection:Disconnect()
+        state.characterAddedConnection = nil
+    end
+
+    if state.m1StopConnection then
+        state.m1StopConnection:Disconnect()
+        state.m1StopConnection = nil
+    end
+
+    if state.noobParryConnection then
+        state.noobParryConnection:Disconnect()
+        state.noobParryConnection = nil
+    end
+
     log("[AUTO PARRY] Completely stopped")
     copyReport()
 
@@ -211,9 +240,96 @@ if successRemote and successRemote:IsA("RemoteEvent") then
             values[i] = tostring(args[i])
         end
 
+        state.lastParrySuccessAt = os.clock()
+        state.inputLockUntil = 0
+        log("[AUTO PARRY] ParrySuccess event received; game input lock cleared")
         log("[AUTO PARRY] ParrySuccess:", table.concat(values, " | "))
         copyReport()
     end)
+end
+
+local noobRemote = remotes and remotes:FindFirstChild("NoobParryHappened")
+
+if noobRemote and noobRemote:IsA("RemoteEvent") then
+    state.noobParryConnection = noobRemote.OnClientEvent:Connect(function(...)
+        if not state.alive then
+            return
+        end
+
+        log("[AUTO PARRY] NoobParryHappened received; game unlocks in 0.11s")
+
+        task.delay(0.11, function()
+            if state.alive then
+                state.inputLockUntil = 0
+                log("[AUTO PARRY] Game input lock cleared by NoobParryHappened")
+                copyReport()
+            end
+        end)
+    end)
+end
+
+local m1StopRemote = remotes and remotes:FindFirstChild("M1Stop")
+
+if m1StopRemote and m1StopRemote:IsA("BindableEvent") then
+    state.m1StopConnection = m1StopRemote.Event:Connect(function(value)
+        state.m1Stopped = value == true
+
+        if state.m1Stopped then
+            log("[AUTO PARRY] Game input gate: M1Stop active")
+        else
+            log("[AUTO PARRY] Game input gate: M1Stop cleared")
+        end
+
+        copyReport()
+    end)
+end
+
+local function bindCharacter(character)
+    if state.animationConnection then
+        state.animationConnection:Disconnect()
+        state.animationConnection = nil
+    end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+        or character:WaitForChild("Humanoid", 5)
+
+    local animator = humanoid and (
+        humanoid:FindFirstChildOfClass("Animator")
+        or humanoid:WaitForChild("Animator", 5)
+    )
+
+    if not animator or not state.alive then
+        return
+    end
+
+    state.animationConnection = animator.AnimationPlayed:Connect(function(track)
+        local isParryTrack =
+            track:GetAttribute("Parry") == true
+            or track:GetAttribute("GrabParry") == true
+
+        if not isParryTrack then
+            return
+        end
+
+        local now = os.clock()
+
+        if now - state.lastAttemptAt <= 0.25 then
+            state.lastInputAcceptedAt = now
+            state.inputLockUntil = math.max(state.inputLockUntil, now + 1.5)
+
+            log("[AUTO PARRY] GAME ACCEPTED INPUT: Parry animation started")
+            log("[AUTO PARRY] Internal game lock estimated: 1.5s unless server reset arrives")
+            copyReport()
+        end
+    end)
+end
+
+state.characterAddedConnection = player.CharacterAdded:Connect(function(character)
+    task.spawn(bindCharacter, character)
+end)
+
+if player.Character then
+    task.spawn(bindCharacter, player.Character)
 end
 
 local function getBlockButton()
@@ -566,6 +682,47 @@ local function processBall(ball, root, now)
         return
     end
 
+    if state.m1Stopped then
+        debugCandidate(ball, info, target, from, "GAME_M1STOP_ACTIVE", st, now)
+        return
+    end
+
+    if now < state.inputLockUntil then
+        debugCandidate(
+            ball,
+            info,
+            target,
+            from,
+            "GAME_INPUT_LOCK_" .. string.format("%.2f", state.inputLockUntil - now),
+            st,
+            now
+        )
+        return
+    end
+
+    local character = player.Character
+
+    if character and character:GetAttribute("Stunned") then
+        debugCandidate(ball, info, target, from, "GAME_CHARACTER_STUNNED", st, now)
+        return
+    end
+
+    if character and character:GetAttribute("DoNotParry") then
+        debugCandidate(ball, info, target, from, "GAME_DONOT_PARRY", st, now)
+        return
+    end
+
+    if player:GetAttribute("CurrentlyEquippedSword") == "COAL" then
+        debugCandidate(ball, info, target, from, "GAME_COAL_SWORD", st, now)
+        return
+    end
+
+    if player:GetAttribute("LobbyParry")
+        and player:GetAttribute("InLobbyParryCooldown") then
+        debugCandidate(ball, info, target, from, "GAME_LOBBY_COOLDOWN", st, now)
+        return
+    end
+
     if info.speed < MIN_CLOSING_SPEED and info.distance > HIT_RADIUS then
         debugCandidate(ball, info, target, from, "SPEED_TOO_LOW", st, now)
         return
@@ -636,6 +793,9 @@ local function processBall(ball, root, now)
 
     local character = player.Character
     local before = character and character:GetAttribute("ParryTime")
+    local attemptAt = os.clock()
+    state.lastAttemptAt = attemptAt
+    state.lastInputAcceptedAt = 0
 
     local ok, err = pcall(fireSignal, button.Activated)
 
@@ -659,6 +819,20 @@ local function processBall(ball, root, now)
             "BEFORE=", before,
             "AFTER=", after
         )
+
+        local acceptedAnimation =
+            state.lastInputAcceptedAt >= attemptAt
+
+        local serverAcknowledged =
+            state.lastParrySuccessAt >= attemptAt
+
+        if acceptedAnimation then
+            log("[AUTO PARRY] INPUT ACCEPTED by game controller")
+        elseif serverAcknowledged then
+            log("[AUTO PARRY] INPUT CONFIRMED by ParrySuccess event")
+        else
+            log("[AUTO PARRY] WARNING: Button signal fired, but no Parry animation or ParrySuccess confirmation was observed")
+        end
 
         copyReport()
     end)
