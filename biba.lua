@@ -19,15 +19,19 @@ local MAX_DISTANCE = 180
 local MIN_CLOSING_SPEED = 8
 local HIT_RADIUS = 12
 local REARM_DELAY = 0.12
+local REARM_DISTANCE_GAIN = 18
+local REARM_RETURN_DISTANCE = 8
 local DEBUG_INTERVAL = 0.15
 local ACCEL_SAMPLE_INTERVAL = 0.05
-local ACCEL_SMOOTHING = 0.20
+local ACCEL_SMOOTHING = 0.35
 local MAX_ACCELERATION = 700
-local ACCEL_MIN_MAGNITUDE = 35
-local ACCEL_DIRECTION_DOT = 0.65
-local ACCEL_REQUIRED_STABLE_SAMPLES = 2
-local TREND_REQUIRED_SAMPLES = 2
-local TREND_SMOOTHING = 0.65
+local ACCEL_MIN_MAGNITUDE = 8
+local ACCEL_DIRECTION_DOT = 0.20
+local TREND_REQUIRED_SAMPLES = 3
+local TREND_SMOOTHING = 0.45
+local DISTANCE_HISTORY_INTERVAL = 0.035
+local DISTANCE_HISTORY_WINDOW = 0.22
+local DISTANCE_HISTORY_MAX_SAMPLES = 8
 local SPEED_DROP_RESET_RATIO = 0.72
 local SPEED_RISE_RESET_RATIO = 1.45
 local VELOCITY_DIRECTION_RESET_DOT = 0.60
@@ -396,6 +400,100 @@ local function getBlockButton()
     return nil
 end
 
+local function updateDistanceTrend(st, now, distance)
+    st.distanceHistory = st.distanceHistory or {}
+
+    if not st.lastDistanceHistoryTime
+        or now - st.lastDistanceHistoryTime >= DISTANCE_HISTORY_INTERVAL then
+
+        local history = st.distanceHistory
+
+        table.insert(history, {
+            time = now,
+            distance = distance
+        })
+
+        st.lastDistanceHistoryTime = now
+
+        while #history > DISTANCE_HISTORY_MAX_SAMPLES do
+            table.remove(history, 1)
+        end
+
+        while #history > 2
+            and now - history[1].time > DISTANCE_HISTORY_WINDOW do
+            table.remove(history, 1)
+        end
+
+        local count = #history
+
+        if count >= TREND_REQUIRED_SAMPLES then
+            local meanTime = 0
+            local meanDistance = 0
+
+            for _, sample in ipairs(history) do
+                meanTime = meanTime + sample.time
+                meanDistance = meanDistance + sample.distance
+            end
+
+            meanTime = meanTime / count
+            meanDistance = meanDistance / count
+
+            local covariance = 0
+            local timeVariance = 0
+
+            for _, sample in ipairs(history) do
+                local timeOffset = sample.time - meanTime
+                covariance = covariance
+                    + timeOffset * (sample.distance - meanDistance)
+                timeVariance = timeVariance + timeOffset * timeOffset
+            end
+
+            if timeVariance > 0 then
+                local measuredClosing = math.clamp(
+                    -covariance / timeVariance,
+                    -400,
+                    400
+                )
+
+                st.distanceTrendRaw = measuredClosing
+
+                if measuredClosing > MIN_CLOSING_SPEED then
+                    local previousClosing = st.distanceClosing or 0
+
+                    if previousClosing > 0 then
+                        st.distanceClosing = previousClosing
+                            + (measuredClosing - previousClosing)
+                                * TREND_SMOOTHING
+                    else
+                        st.distanceClosing = measuredClosing
+                    end
+
+                    st.distanceClosingSamples = count
+                    st.distanceNonClosingSince = nil
+                elseif measuredClosing > -MIN_CLOSING_SPEED then
+                    st.distanceClosing = (st.distanceClosing or 0) * 0.85
+                    st.distanceClosingSamples = count
+                    st.distanceNonClosingSince = nil
+                else
+                    st.distanceNonClosingSince =
+                        st.distanceNonClosingSince or now
+                    st.distanceClosing = (st.distanceClosing or 0) * 0.75
+
+                    if now - st.distanceNonClosingSince
+                        > DISTANCE_HISTORY_WINDOW then
+                        st.distanceClosing = 0
+                        st.distanceClosingSamples = 0
+                    else
+                        st.distanceClosingSamples = count
+                    end
+                end
+            end
+        else
+            st.distanceClosingSamples = count
+        end
+    end
+end
+
 local function predict(ball, root, st, now)
     local relative = ball.Position - root.Position
     local distance = relative.Magnitude
@@ -414,8 +512,6 @@ local function predict(ball, root, st, now)
         st.acceleration = Vector3.zero
         st.lastMeasuredAcceleration = nil
         st.accelerationStableSamples = 0
-        st.distanceClosing = 0
-        st.distanceClosingSamples = 0
     elseif now - st.sampleTime >= ACCEL_SAMPLE_INTERVAL then
         local dt = now - st.sampleTime
 
@@ -445,53 +541,30 @@ local function predict(ball, root, st, now)
             local discontinuity =
                 speedDropped or speedJumped or directionChanged
 
-            local measuredDistanceClosing =
-                (st.sampleDistance - distance) / dt
+            local measuredAcceleration =
+                (velocity - previousVelocity) / dt
 
-            if measuredDistanceClosing > MIN_CLOSING_SPEED then
-                if (st.distanceClosingSamples or 0) > 0 then
-                    st.distanceClosing =
-                        st.distanceClosing
-                        + (measuredDistanceClosing - st.distanceClosing)
-                            * TREND_SMOOTHING
-                    st.distanceClosingSamples =
-                        (st.distanceClosingSamples or 0) + 1
-                else
-                    st.distanceClosing = measuredDistanceClosing
-                    st.distanceClosingSamples = 1
-                end
-            else
-                st.distanceClosing = 0
-                st.distanceClosingSamples = 0
+            local measuredMagnitude = measuredAcceleration.Magnitude
+
+            if measuredMagnitude > MAX_ACCELERATION then
+                measuredAcceleration =
+                    measuredAcceleration.Unit * MAX_ACCELERATION
+                measuredMagnitude = MAX_ACCELERATION
             end
 
             if discontinuity then
-                st.acceleration = Vector3.zero
-                st.lastMeasuredAcceleration = nil
-                st.accelerationStableSamples = 0
+                st.acceleration = measuredAcceleration
+                st.accelerationStableSamples = 1
             else
-                local measuredAcceleration =
-                    (velocity - previousVelocity) / dt
+                st.acceleration =
+                    (st.acceleration or Vector3.zero):Lerp(
+                        measuredAcceleration,
+                        ACCEL_SMOOTHING
+                    )
 
-                local measuredMagnitude = measuredAcceleration.Magnitude
+                local previousMeasured = st.lastMeasuredAcceleration
 
-                if measuredMagnitude > MAX_ACCELERATION then
-                    measuredAcceleration =
-                        measuredAcceleration.Unit * MAX_ACCELERATION
-                    measuredMagnitude = MAX_ACCELERATION
-                end
-
-                if measuredMagnitude < ACCEL_MIN_MAGNITUDE then
-                    st.accelerationStableSamples = 0
-                    st.lastMeasuredAcceleration = nil
-                    st.acceleration =
-                        (st.acceleration or Vector3.zero):Lerp(
-                            Vector3.zero,
-                            0.5
-                        )
-                else
-                    local previousMeasured = st.lastMeasuredAcceleration
-
+                if measuredMagnitude >= ACCEL_MIN_MAGNITUDE then
                     if previousMeasured
                         and previousMeasured.Magnitude >= ACCEL_MIN_MAGNITUDE
                         and previousMeasured.Unit:Dot(measuredAcceleration.Unit)
@@ -500,27 +573,21 @@ local function predict(ball, root, st, now)
                             (st.accelerationStableSamples or 0) + 1
                     else
                         st.accelerationStableSamples = 1
-                        st.acceleration = Vector3.zero
                     end
-
-                    st.lastMeasuredAcceleration = measuredAcceleration
-
-                    if st.accelerationStableSamples
-                        >= ACCEL_REQUIRED_STABLE_SAMPLES then
-                        st.acceleration =
-                            (st.acceleration or Vector3.zero):Lerp(
-                                measuredAcceleration,
-                                ACCEL_SMOOTHING
-                            )
-                    end
+                else
+                    st.accelerationStableSamples = 0
                 end
             end
+
+            st.lastMeasuredAcceleration = measuredAcceleration
         end
 
         st.sampleVelocity = velocity
         st.sampleDistance = distance
         st.sampleTime = now
     end
+
+    updateDistanceTrend(st, now, distance)
 
     local acceleration = st.acceleration or Vector3.zero
     local accelerationMagnitude = acceleration.Magnitude
@@ -585,14 +652,15 @@ local function predict(ball, root, st, now)
     local distanceTrendContact = math.huge
 
     if (st.distanceClosingSamples or 0) >= TREND_REQUIRED_SAMPLES
-        and (st.distanceClosing or 0) > MIN_CLOSING_SPEED then
+        and (st.distanceClosing or 0) > MIN_CLOSING_SPEED
+        and (st.distanceTrendRaw or 0) > -MIN_CLOSING_SPEED then
         distanceTrendContact =
             math.max(0, distance - HIT_RADIUS) / st.distanceClosing
     end
 
     local contactTime = trajectoryContact
 
-    if contactTime == math.huge and distanceTrendContact < math.huge then
+    if distanceTrendContact < contactTime then
         contactTime = distanceTrendContact
         contactSource = "DISTANCE_TREND"
     end
@@ -610,6 +678,7 @@ local function predict(ball, root, st, now)
         accelerationSamples = st.accelerationStableSamples or 0,
         distanceClosing = st.distanceClosing or 0,
         distanceClosingSamples = st.distanceClosingSamples or 0,
+        distanceTrendRaw = st.distanceTrendRaw or 0,
         contactSource = contactSource,
         relative = relative,
         relativeVelocity = velocity,
@@ -682,6 +751,7 @@ local function debugCandidate(ball, info, target, from, reason, st, now)
         "ACCEL=", string.format("%.2f", info.acceleration),
         "ACCEL_STABLE=", info.accelerationSamples,
         "DIST_CLOSING=", string.format("%.2f", info.distanceClosing),
+        "TREND_RAW=", string.format("%.2f", info.distanceTrendRaw),
         "TREND_SAMPLES=", info.distanceClosingSamples,
         "SOURCE=", info.contactSource,
         "CENTER_ETA=", string.format("%.3f", info.centerETA),
@@ -727,13 +797,45 @@ local function processBall(ball, root, now)
         ballStates[ball] = st
     end
 
-    if st.predictFrom ~= from or st.predictTarget ~= target then
+    local targetChanged = st.predictTarget ~= target
+    local fromChanged = st.predictFrom ~= from
+
+    if targetChanged then
         st.sampleVelocity = nil
         st.sampleTime = nil
         st.acceleration = Vector3.zero
-        st.predictFrom = from
-        st.predictTarget = target
+        st.lastMeasuredAcceleration = nil
+        st.accelerationStableSamples = 0
+        st.distanceHistory = {}
+        st.lastDistanceHistoryTime = nil
+        st.distanceClosing = 0
+        st.distanceClosingSamples = 0
+        st.distanceTrendRaw = 0
+        st.distanceNonClosingSince = nil
+    elseif fromChanged then
+        st.sampleVelocity = nil
+        st.sampleTime = nil
+        st.acceleration = Vector3.zero
+        st.lastMeasuredAcceleration = nil
+        st.accelerationStableSamples = 0
+
+        local history = st.distanceHistory or {}
+
+        while #history > 2 do
+            table.remove(history, 1)
+        end
+
+        st.distanceHistory = history
+        st.lastDistanceHistoryTime =
+            history[#history] and history[#history].time or nil
+        st.distanceClosing = 0
+        st.distanceClosingSamples = #history
+        st.distanceTrendRaw = 0
+        st.distanceNonClosingSince = nil
     end
+
+    st.predictFrom = from
+    st.predictTarget = target
 
     local info = predict(ball, root, st, now)
 
@@ -784,25 +886,38 @@ local function processBall(ball, root, now)
             if returnedToMe or newSender then
                 st.fired = false
                 st.seenAwayTarget = false
-                st.awaySince = nil
+                st.triggerDistance = nil
+                st.postTriggerMaxDistance = nil
+                st.sawPostTriggerSeparation = false
 
                 log("[AUTO PARRY] New incoming segment:", ball.Name)
-            end
-        end
-
-        if st.fired then
-            if info.closing < -MIN_CLOSING_SPEED then
-                st.awaySince = st.awaySince or now
-
-                if now - st.awaySince >= REARM_DELAY then
-                    st.fired = false
-                    st.awaySince = nil
-                    st.seenAwayTarget = false
-
-                    log("[AUTO PARRY] Ball rearmed:", ball.Name)
-                end
             else
-                st.awaySince = nil
+                st.postTriggerMaxDistance = math.max(
+                    st.postTriggerMaxDistance or info.distance,
+                    info.distance
+                )
+
+                if st.triggerDistance
+                    and st.postTriggerMaxDistance
+                        >= st.triggerDistance + REARM_DISTANCE_GAIN then
+                    st.sawPostTriggerSeparation = true
+                end
+
+                local returnedAfterClearSeparation =
+                    st.sawPostTriggerSeparation
+                    and info.distance
+                        <= st.postTriggerMaxDistance - REARM_RETURN_DISTANCE
+                    and (st.distanceClosing or 0) > MIN_CLOSING_SPEED
+                    and (st.distanceTrendRaw or 0) > -MIN_CLOSING_SPEED
+
+                if returnedAfterClearSeparation then
+                    st.fired = false
+                    st.triggerDistance = nil
+                    st.postTriggerMaxDistance = nil
+                    st.sawPostTriggerSeparation = false
+
+                    log("[AUTO PARRY] Ball returned after clear separation:", ball.Name)
+                end
             end
         end
     end
@@ -895,7 +1010,9 @@ local function processBall(ball, root, now)
     end
 
     st.fired = true
-    st.awaySince = nil
+    st.triggerDistance = info.distance
+    st.postTriggerMaxDistance = info.distance
+    st.sawPostTriggerSeparation = false
     st.seenAwayTarget = false
 
     state.lastStatus = string.format(
@@ -935,6 +1052,9 @@ local function processBall(ball, root, now)
         log("[AUTO PARRY] Block Activated fired")
     else
         st.fired = false
+        st.triggerDistance = nil
+        st.postTriggerMaxDistance = nil
+        st.sawPostTriggerSeparation = false
         log("[AUTO PARRY] Activation error:", err)
     end
 
@@ -975,9 +1095,10 @@ end
 log("[AUTO PARRY] Started")
 log("[AUTO PARRY] Contact-time detection enabled")
 log("[AUTO PARRY] Ball checked every Heartbeat")
-log("[AUTO PARRY] Acceleration requires stable consecutive samples")
-log("[AUTO PARRY] Distance-trend contact prediction enabled")
-log("[AUTO PARRY] Sudden speed changes reset acceleration history")
+log("[AUTO PARRY] Curved-path acceleration tracking enabled")
+log("[AUTO PARRY] Rolling distance-history prediction enabled")
+log("[AUTO PARRY] Brief distance increases no longer erase approach history")
+log("[AUTO PARRY] Sudden speed/direction changes reseed acceleration from latest samples")
 log("[AUTO PARRY] Contact inside hit radius bypasses closing-speed rejection")
 log("[AUTO PARRY] Maximum contact limit:", CONTACT_LIMIT)
 log("[AUTO PARRY] Adaptive contact timing enabled")
