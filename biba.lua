@@ -18,6 +18,7 @@ local SPEED_FOR_FULL_CONTACT_LIMIT = 220
 local MAX_DISTANCE = 180
 local MIN_CLOSING_SPEED = 8
 local HIT_RADIUS = 12
+local MAX_VISUAL_RADIUS = 65
 local REARM_DELAY = 0.12
 local REARM_DISTANCE_GAIN = 18
 local REARM_RETURN_DISTANCE = 8
@@ -666,6 +667,40 @@ local function predict(ball, root, st, now)
     }
 end
 
+local function getDynamicTriggerRadius(info, effectiveContactLimit)
+    local radialAcceleration = 0
+
+    if info.relative and info.relative.Magnitude > 0
+        and info.relativeAcceleration then
+        radialAcceleration =
+            -info.relative.Unit:Dot(info.relativeAcceleration)
+    end
+
+    local velocityApproach =
+        info.closing * effectiveContactLimit
+        + 0.5 * radialAcceleration
+            * effectiveContactLimit * effectiveContactLimit
+
+    local trendApproach = 0
+
+    if info.distanceTrendRaw > MIN_CLOSING_SPEED then
+        trendApproach =
+            info.distanceClosing * effectiveContactLimit
+    end
+
+    local projectedApproach = math.max(
+        0,
+        velocityApproach,
+        trendApproach
+    )
+
+    return math.clamp(
+        HIT_RADIUS + projectedApproach,
+        HIT_RADIUS,
+        MAX_VISUAL_RADIUS
+    )
+end
+
 local function debugCandidate(ball, info, target, from, reason, st, now)
     if now - (st.lastDebug or 0) < DEBUG_INTERVAL then
         return
@@ -755,24 +790,37 @@ local function processBall(ball, root, now)
         CONTACT_LIMIT
     )
 
+    if target == player.Name
+        and info.distanceTrendContact < info.contact
+        and info.distanceTrendRaw > MIN_CLOSING_SPEED
+        and info.distanceClosingSamples >= TREND_REQUIRED_SAMPLES then
+        info.contact = info.distanceTrendContact
+        info.contactSource = "TARGET_DISTANCE_TREND"
+    end
+
     if not st.fired then
         local priority = target == player.Name and 0 or 1
+        local visualScore = info.contact < math.huge
+            and info.contact
+            or info.distance / math.max(info.speed, 1)
         local current = state.visualCandidate
 
         if not current
             or priority < current.priority
-            or (priority == current.priority and info.miss < current.miss) then
+            or (priority == current.priority and visualScore < current.score) then
             state.visualCandidate = {
                 priority = priority,
+                score = visualScore,
+                radius = getDynamicTriggerRadius(info, effectiveContactLimit),
                 miss = info.miss,
                 ball = ball.Name,
                 target = target,
-                contact = info.trajectoryContact,
+                contact = info.contact,
                 limit = effectiveContactLimit,
-                willIntersect = info.trajectoryContact < math.huge,
+                willIntersect = info.contact < math.huge,
                 triggering =
                     target == player.Name
-                    and info.trajectoryContact <= effectiveContactLimit
+                    and info.contact <= effectiveContactLimit
             }
         end
     end
@@ -1012,9 +1060,10 @@ log("[AUTO PARRY] Ball checked every Heartbeat")
 log("[AUTO PARRY] Tracking every real ball regardless of target")
 log("[AUTO PARRY] Motion history survives target and sender changes")
 log("[AUTO PARRY] Curved-path trajectory prediction enabled")
-log("[AUTO PARRY] Distance trend is diagnostic only; it cannot trigger Block")
-log("[AUTO PARRY] Block requires target match and predicted path intersection")
+log("[AUTO PARRY] Targeted distance trend can advance curved-path contact timing")
+log("[AUTO PARRY] Block requires target match and inbound distance trend or path intersection")
 log("[AUTO PARRY] Physical hit radius:", HIT_RADIUS)
+log("[AUTO PARRY] Dynamic visualization radius capped at:", MAX_VISUAL_RADIUS)
 log("[AUTO PARRY] Contact inside hit radius bypasses closing-speed rejection")
 log("[AUTO PARRY] Maximum contact limit:", CONTACT_LIMIT)
 log("[AUTO PARRY] Adaptive contact timing enabled")
@@ -1080,6 +1129,7 @@ state.heartbeat = RunService.Heartbeat:Connect(function()
     local visual = state.visualCandidate
 
     if visual then
+        radiusAdornment.Radius = visual.radius
         radiusAdornment.Color3 = visual.triggering
             and Color3.fromRGB(255, 190, 75)
             or Color3.fromRGB(80, 205, 255)
@@ -1089,19 +1139,21 @@ state.heartbeat = RunService.Heartbeat:Connect(function()
 
         if visual.willIntersect then
             zoneLabel.Text = string.format(
-                "T:%d | %s %s | %.2f/%.2f",
+                "T:%d | %s %s | R %.1f | %.2f/%.2f",
                 trackedCount,
                 visual.ball,
                 targetLabel,
+                visual.radius,
                 visual.contact,
                 visual.limit
             )
         else
             zoneLabel.Text = string.format(
-                "T:%d | %s %s | MISS %.1f",
+                "T:%d | %s %s | R %.1f | MISS %.1f",
                 trackedCount,
                 visual.ball,
                 targetLabel,
+                visual.radius,
                 visual.miss
             )
         end
@@ -1110,6 +1162,7 @@ state.heartbeat = RunService.Heartbeat:Connect(function()
             and Color3.fromRGB(255, 190, 75)
             or Color3.fromRGB(145, 190, 220)
     else
+        radiusAdornment.Radius = HIT_RADIUS
         zoneLabel.Text = string.format(
             "T:%d | tracking all balls",
             trackedCount
