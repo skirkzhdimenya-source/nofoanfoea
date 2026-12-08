@@ -602,26 +602,57 @@ local function predict(ball, root, st, now)
         distanceClosingSamples = st.distanceClosingSamples or 0,
         contactSource = contactSource,
         relative = relative,
-        relativeVelocity = velocity
+        relativeVelocity = velocity,
+        relativeAcceleration = acceleration
     }
 end
 
 local function getDynamicTriggerRadius(info, effectiveContactLimit)
-    if info.contact <= 0 then
+    if info.contactSource == "INSIDE_RADIUS" then
         return HIT_RADIUS
     end
 
-    local predictedClosing = (info.distance - HIT_RADIUS) / info.contact
+    if info.contactSource == "DISTANCE_TREND" then
+        return math.clamp(
+            HIT_RADIUS + math.max(0, info.distanceClosing) * effectiveContactLimit,
+            HIT_RADIUS,
+            MAX_DISTANCE
+        )
+    end
 
-    if predictedClosing <= 0 then
+    local relative = info.relative
+    local velocity = info.relativeVelocity
+    local acceleration = info.relativeAcceleration
+
+    if not relative or relative.Magnitude <= 0 then
         return HIT_RADIUS
     end
 
-    return math.clamp(
-        HIT_RADIUS + predictedClosing * effectiveContactLimit,
-        HIT_RADIUS,
-        MAX_DISTANCE
-    )
+    local direction = relative.Unit
+    local radius = HIT_RADIUS
+    local steps = math.ceil(effectiveContactLimit / PREDICTION_STEP)
+
+    for i = 1, steps do
+        local t = math.min(i * PREDICTION_STEP, effectiveContactLimit)
+        local displacement =
+            velocity * t + acceleration * (0.5 * t * t)
+        local along = displacement:Dot(direction)
+        local perpendicularSquared = math.max(
+            0,
+            displacement:Dot(displacement) - along * along
+        )
+
+        if perpendicularSquared <= HIT_RADIUS * HIT_RADIUS then
+            local candidateRadius =
+                -along + math.sqrt(HIT_RADIUS * HIT_RADIUS - perpendicularSquared)
+
+            if candidateRadius > radius then
+                radius = candidateRadius
+            end
+        end
+    end
+
+    return math.clamp(radius, HIT_RADIUS, MAX_DISTANCE)
 end
 
 local function debugCandidate(ball, info, target, from, reason, st, now)
