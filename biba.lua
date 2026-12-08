@@ -18,9 +18,19 @@ local debugGetUpvalue = debug and debug.getupvalue
 local debugInfo = debug and debug.info
 local clipboard = setclipboard or toclipboard
 
-local TRIGGER_TTI = 0.55
-local RETRY_INTERVAL = 0.10
-local FALLBACK_CONFIRM_WINDOW = 0.30
+local CONTACT_RADIUS = 12
+local BASE_TRIGGER_TTI = 0.18
+local MIN_TRIGGER_TTI = 0.10
+local SPEED_WINDOW_REDUCTION = 0.0004
+local PING_WINDOW_FACTOR = 0.12
+local MAX_PING_BUFFER = 0.025
+local MAX_VISUAL_RADIUS = 48
+local MIN_CLOSING_SPEED = 7
+local TARGET_STABLE_TIME = 0.025
+local TARGET_STABLE_SAMPLES = 2
+
+local RETRY_INTERVAL = 0.15
+local FALLBACK_CONFIRM_WINDOW = 0.45
 local DEBUG_INTERVAL = 0.16
 local POSITION_SAMPLE_MIN_DT = 0.012
 local POSITION_SAMPLE_MAX_DT = 0.25
@@ -355,28 +365,47 @@ local function markPendingAccepted(reason)
         return
     end
 
-    if os.clock() - pending.at <= FALLBACK_CONFIRM_WINDOW + 0.15 then
-        pending.ballState.fired = true
-        pending.ballState.acceptedAt = os.clock()
+    local now = os.clock()
 
-        log(
-            "[AUTO PARRY] FALLBACK INPUT ACCEPTED",
-            "BALL=", pending.ballName,
-            "CONFIRM=", reason
-        )
-    end
+    pending.ballState.fired = true
+    pending.ballState.acceptedAt = now
+    pending.ballState.lastAttempt = now
+
+    log(
+        "[AUTO PARRY] INPUT ACCEPTED",
+        "BALL=", pending.ballName,
+        "CONFIRM=", reason
+    )
 
     state.pendingFallback = nil
+    state.lastStatus = "Блок принят игрой"
     copyReport()
 end
 
 local function attemptGameBlock(ball, ballState)
     resolveGameBlockHandler()
 
+    if state.pendingFallback then
+        return "PENDING"
+    end
+
+    local pending = {
+        ballState = ballState,
+        ballName = ball.Name,
+        at = os.clock()
+    }
+
+    state.pendingFallback = pending
+    ballState.lastAttempt = pending.at
+
     if state.blockHandler then
         local ok, accepted = pcall(state.blockHandler)
 
         if not ok then
+            if state.pendingFallback == pending then
+                state.pendingFallback = nil
+            end
+
             log("[AUTO PARRY] Direct fn6 call failed:", accepted)
             state.blockHandler = nil
             state.handlerMode = "UNRESOLVED"
@@ -384,52 +413,65 @@ local function attemptGameBlock(ball, ballState)
         end
 
         if accepted == true then
-            ballState.fired = true
-            ballState.acceptedAt = os.clock()
-            log("[AUTO PARRY] GAME ACCEPTED BLOCK", "BALL=", ball.Name, "METHOD=fn6")
-            state.lastStatus = "Блок принят игрой"
-            copyReport()
+            if state.pendingFallback == pending then
+                markPendingAccepted("fn6-return")
+            end
+
             return "ACCEPTED"
         end
 
         if accepted == false then
+            if state.pendingFallback == pending then
+                state.pendingFallback = nil
+            end
+
             ballState.lastRejectedAt = os.clock()
             state.lastStatus = "Игра пока отклоняет блок"
             return "REJECTED"
         end
 
-        log("[AUTO PARRY] fn6 returned unexpected value:", accepted)
-        return "UNKNOWN"
+        return state.pendingFallback == pending and "PENDING" or "ACCEPTED"
     end
 
     local button = getBlockButton()
 
     if not button then
+        if state.pendingFallback == pending then
+            state.pendingFallback = nil
+        end
+
         state.lastStatus = "Кнопка Block не найдена"
         return "NO_BUTTON"
     end
 
     if type(fireSignal) ~= "function" then
+        if state.pendingFallback == pending then
+            state.pendingFallback = nil
+        end
+
         state.lastStatus = "Нет fn6 и firesignal"
         return "NO_EXECUTOR_API"
     end
 
+    log("[AUTO PARRY] Dispatching Block.Activated", "BALL=", ball.Name)
+
     local ok, err = pcall(fireSignal, button.Activated)
 
     if not ok then
+        if state.pendingFallback == pending then
+            state.pendingFallback = nil
+        end
+
         log("[AUTO PARRY] firesignal failed:", err)
         return "ERROR"
     end
 
-    state.pendingFallback = {
-        ballState = ballState,
-        ballName = ball.Name,
-        at = os.clock()
-    }
+    if state.pendingFallback == pending then
+        state.lastStatus = "Сигнал отправлен, жду подтверждение"
+        return "FALLBACK_SENT"
+    end
 
-    state.lastStatus = "Сигнал отправлен, жду подтверждение"
-    log("[AUTO PARRY] Block.Activated signal sent", "BALL=", ball.Name)
-    return "FALLBACK_SENT"
+    return "ACCEPTED"
 end
 
 local function readZoomiesVelocity(ball)
@@ -494,60 +536,92 @@ local function getBallVelocity(ball, ballState, now)
     return Vector3.zero, 0, "NO_SPEED", zoomiesSpeed, positionSpeed, assemblySpeed
 end
 
-local function getBallState(ball, target, from)
+local function getBallState(ball, target, from, now)
     local ballState = ballStates[ball]
 
     if not ballState then
         ballState = {
-            lastTarget = target,
+            stableTarget = nil,
+            pendingTarget = target,
+            pendingTargetAt = now,
+            pendingTargetSamples = 1,
             lastFrom = from,
             lastPosition = nil,
             lastPositionAt = nil,
             lastDebug = 0,
             lastAttempt = 0,
             lastRejectedAt = 0,
-            fired = false
+            fired = false,
+            flightId = 0
         }
 
         ballStates[ball] = ballState
         return ballState
     end
 
-    if target ~= ballState.lastTarget then
-        ballState.fired = false
-        ballState.lastAttempt = 0
-        ballState.lastRejectedAt = 0
-
-        log(
-            "[AUTO PARRY] Target changed; ball rearmed",
-            "BALL=", ball.Name,
-            "FROM=", ballState.lastTarget,
-            "TO=", target
-        )
+    if target ~= ballState.pendingTarget then
+        ballState.pendingTarget = target
+        ballState.pendingTargetAt = now
+        ballState.pendingTargetSamples = 1
+    else
+        ballState.pendingTargetSamples = ballState.pendingTargetSamples + 1
     end
 
-    if from ~= ballState.lastFrom
-        and ballState.lastFrom ~= nil
-        and from ~= nil then
-        ballState.fired = false
-        ballState.lastAttempt = 0
-        ballState.lastRejectedAt = 0
+    local targetIsStable =
+        ballState.pendingTargetSamples >= TARGET_STABLE_SAMPLES
+        and now - ballState.pendingTargetAt >= TARGET_STABLE_TIME
 
-        log(
-            "[AUTO PARRY] Sender changed; new flight segment",
-            "BALL=", ball.Name,
-            "FROM=", ballState.lastFrom,
-            "TO=", from
-        )
+    if targetIsStable and ballState.stableTarget ~= ballState.pendingTarget then
+        local previousTarget = ballState.stableTarget
+        ballState.stableTarget = ballState.pendingTarget
+
+        if ballState.stableTarget == player.Name
+            and previousTarget ~= player.Name then
+            ballState.fired = false
+            ballState.lastAttempt = 0
+            ballState.lastRejectedAt = 0
+            ballState.flightId = ballState.flightId + 1
+
+            log(
+                "[AUTO PARRY] Stable inbound target acquired",
+                "BALL=", ball.Name,
+                "FROM=", ballState.lastFrom,
+                "FLIGHT=", ballState.flightId
+            )
+        elseif previousTarget == player.Name
+            and ballState.stableTarget ~= player.Name then
+            log(
+                "[AUTO PARRY] Stable target left local player",
+                "BALL=", ball.Name,
+                "TO=", ballState.stableTarget
+            )
+        end
     end
 
-    ballState.lastTarget = target
     ballState.lastFrom = from
 
     return ballState
 end
 
-local function logBall(ball, target, from, distance, speed, eta, source, alignment, reason, ballState, zoomiesSpeed, positionSpeed, assemblySpeed)
+local function logBall(
+    ball,
+    target,
+    from,
+    distance,
+    speed,
+    speedSource,
+    closingSpeed,
+    eta,
+    window,
+    zoneRadius,
+    pingMs,
+    alignment,
+    reason,
+    ballState,
+    zoomiesSpeed,
+    positionSpeed,
+    assemblySpeed
+)
     local now = os.clock()
 
     if now - ballState.lastDebug < DEBUG_INTERVAL then
@@ -563,14 +637,17 @@ local function logBall(ball, target, from, distance, speed, eta, source, alignme
         "FROM=", from,
         "DIST=", string.format("%.2f", distance),
         "SPEED=", string.format("%.2f", speed),
-        "SPEED_SOURCE=", source,
+        "CLOSING=", string.format("%.2f", closingSpeed),
+        "SPEED_SOURCE=", speedSource,
         "ZOOMIES_SPEED=", string.format("%.2f", zoomiesSpeed),
         "POSITION_SPEED=", string.format("%.2f", positionSpeed),
         "ASSEMBLY_SPEED_DIAGNOSTIC=", string.format("%.2f", assemblySpeed),
         "ALIGN=", string.format("%.2f", alignment),
-        "ETA=", eta == math.huge and "inf" or string.format("%.3f", eta),
-        "WINDOW=", string.format("%.2f", TRIGGER_TTI),
-        "ZONE_RADIUS=", string.format("%.1f", speed * TRIGGER_TTI),
+        "ETA_CONTACT=", eta == math.huge and "inf" or string.format("%.3f", eta),
+        "WINDOW=", string.format("%.3f", window),
+        "ZONE_RADIUS=", string.format("%.1f", zoneRadius),
+        "PING_MS=", string.format("%.0f", pingMs),
+        "FLIGHT=", ballState.flightId,
         "FIRED=", ballState.fired,
         "REASON=", reason
     )
@@ -751,20 +828,60 @@ local function getLocalGateReason()
     return nil
 end
 
+local function getPingMs(now)
+    if now - (state.lastPingAt or 0) < 0.5 then
+        return state.pingMs or 0
+    end
+
+    state.lastPingAt = now
+    state.pingMs = 0
+
+    local ok, value = pcall(function()
+        return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
+    end)
+
+    if ok and type(value) == "number" then
+        state.pingMs = math.max(0, value)
+    end
+
+    return state.pingMs
+end
+
+local function getTriggerWindow(closingSpeed, pingMs)
+    local speedReduction =
+        math.max(0, closingSpeed - 100) * SPEED_WINDOW_REDUCTION
+
+    local pingBuffer = math.clamp(
+        (pingMs / 1000) * PING_WINDOW_FACTOR,
+        0,
+        MAX_PING_BUFFER
+    )
+
+    return math.clamp(
+        BASE_TRIGGER_TTI - speedReduction + pingBuffer,
+        MIN_TRIGGER_TTI,
+        BASE_TRIGGER_TTI + MAX_PING_BUFFER
+    )
+end
+
 local function processFrame()
     if not state.alive then
         return
     end
 
     local now = os.clock()
+    local pingMs = getPingMs(now)
 
     if state.pendingFallback
         and now - state.pendingFallback.at > FALLBACK_CONFIRM_WINDOW then
-        log(
-            "[AUTO PARRY] Fallback signal was not confirmed",
-            "BALL=", state.pendingFallback.ballName
-        )
+        local pending = state.pendingFallback
+        pending.ballState.lastAttempt = now
         state.pendingFallback = nil
+
+        log(
+            "[AUTO PARRY] Input was not confirmed; retry unlocked",
+            "BALL=", pending.ballName
+        )
         copyReport()
     end
 
@@ -787,7 +904,13 @@ local function processFrame()
         return
     end
 
+    local rootVelocity = Vector3.zero
+    pcall(function()
+        rootVelocity = root.AssemblyLinearVelocity
+    end)
+
     local trackedCount = 0
+    local targetedAtPlayer = 0
     local visualCandidate = nil
     local actionCandidate = nil
 
@@ -795,103 +918,125 @@ local function processFrame()
         if ball:IsA("BasePart") and ball:GetAttribute("realBall") == true then
             trackedCount = trackedCount + 1
 
-            local target = ball:GetAttribute("target")
+            local rawTarget = ball:GetAttribute("target")
             local from = ball:GetAttribute("from")
-            local ballState = getBallState(ball, target, from)
+            local ballState = getBallState(ball, rawTarget, from, now)
 
             local velocity, speed, speedSource, zoomiesSpeed, positionSpeed, assemblySpeed =
                 getBallVelocity(ball, ballState, now)
 
             local offset = ball.Position - root.Position
             local distance = offset.Magnitude
-            local eta = speed > 0 and distance / speed or math.huge
+            local toPlayer = distance > 0.001 and -offset.Unit or Vector3.zero
 
+            local relativeVelocity = velocity - rootVelocity
+            local relativeSpeed = relativeVelocity.Magnitude
+            local closingSpeed = 0
             local alignment = 0
 
-            if speed > 0.5 and distance > 0.001 then
-                alignment = velocity.Unit:Dot(-offset.Unit)
+            if relativeSpeed > 0.5 and distance > 0.001 then
+                alignment = relativeVelocity.Unit:Dot(toPlayer)
+                closingSpeed = relativeVelocity:Dot(toPlayer)
             end
 
-            if speed > 0.5 then
-                local priority = target == player.Name and 0 or 1
-                local current = visualCandidate
+            local targetConfirmed =
+                rawTarget == player.Name
+                and ballState.stableTarget == player.Name
 
-                if not current
-                    or priority < current.priority
-                    or (priority == current.priority and eta < current.eta) then
-                    visualCandidate = {
-                        priority = priority,
-                        ball = ball.Name,
-                        target = target,
+            if targetConfirmed then
+                targetedAtPlayer = targetedAtPlayer + 1
+
+                if closingSpeed > MIN_CLOSING_SPEED then
+                    local nominalWindow = getTriggerWindow(closingSpeed, pingMs)
+
+                    local windowByVisualLimit =
+                        (MAX_VISUAL_RADIUS - CONTACT_RADIUS) / closingSpeed
+
+                    local effectiveWindow = math.min(
+                        nominalWindow,
+                        windowByVisualLimit
+                    )
+
+                    local zoneRadius = math.clamp(
+                        CONTACT_RADIUS + closingSpeed * effectiveWindow,
+                        CONTACT_RADIUS,
+                        MAX_VISUAL_RADIUS
+                    )
+
+                    local eta = math.max(0, distance - CONTACT_RADIUS) / closingSpeed
+
+                    local candidate = {
+                        ball = ball,
+                        ballState = ballState,
+                        eta = eta,
+                        window = effectiveWindow,
+                        zoneRadius = zoneRadius,
                         distance = distance,
                         speed = speed,
+                        closingSpeed = closingSpeed,
                         speedSource = speedSource,
-                        eta = eta,
-                        radius = speed * TRIGGER_TTI,
+                        zoomiesSpeed = zoomiesSpeed,
+                        positionSpeed = positionSpeed,
+                        assemblySpeed = assemblySpeed,
                         alignment = alignment,
-                        triggering =
-                            target == player.Name
-                            and eta <= TRIGGER_TTI
+                        from = from,
+                        pingMs = pingMs
                     }
-                end
-            end
 
-            if target == player.Name and not ballState.fired and speed > 0.5 then
-                local reason
+                    if not visualCandidate or eta < visualCandidate.eta then
+                        visualCandidate = candidate
+                    end
 
-                if eta <= TRIGGER_TTI then
-                    reason = "INSIDE_TTI_WINDOW"
+                    local reason = eta <= effectiveWindow
+                        and "INSIDE_CONTACT_WINDOW"
+                        or "WAITING_FOR_CONTACT_WINDOW"
 
-                    if not actionCandidate or eta < actionCandidate.eta then
-                        actionCandidate = {
-                            ball = ball,
-                            ballState = ballState,
-                            eta = eta,
-                            distance = distance,
-                            speed = speed,
-                            speedSource = speedSource,
-                            zoomiesSpeed = zoomiesSpeed,
-                            positionSpeed = positionSpeed,
-                            assemblySpeed = assemblySpeed,
-                            alignment = alignment,
-                            from = from
-                        }
+                    logBall(
+                        ball,
+                        rawTarget,
+                        from,
+                        distance,
+                        speed,
+                        speedSource,
+                        closingSpeed,
+                        eta,
+                        effectiveWindow,
+                        zoneRadius,
+                        pingMs,
+                        alignment,
+                        reason,
+                        ballState,
+                        zoomiesSpeed,
+                        positionSpeed,
+                        assemblySpeed
+                    )
+
+                    if not ballState.fired
+                        and eta <= effectiveWindow
+                        and (not actionCandidate or eta < actionCandidate.eta) then
+                        actionCandidate = candidate
                     end
                 else
-                    reason = "WAITING_FOR_TTI"
+                    logBall(
+                        ball,
+                        rawTarget,
+                        from,
+                        distance,
+                        speed,
+                        speedSource,
+                        closingSpeed,
+                        math.huge,
+                        0,
+                        CONTACT_RADIUS,
+                        pingMs,
+                        alignment,
+                        "NO_RADIAL_APPROACH",
+                        ballState,
+                        zoomiesSpeed,
+                        positionSpeed,
+                        assemblySpeed
+                    )
                 end
-
-                logBall(
-                    ball,
-                    target,
-                    from,
-                    distance,
-                    speed,
-                    eta,
-                    speedSource,
-                    alignment,
-                    reason,
-                    ballState,
-                    zoomiesSpeed,
-                    positionSpeed,
-                    assemblySpeed
-                )
-            elseif target == player.Name and speed <= 0.5 then
-                logBall(
-                    ball,
-                    target,
-                    from,
-                    distance,
-                    speed,
-                    math.huge,
-                    speedSource,
-                    alignment,
-                    "NO_VALID_SPEED",
-                    ballState,
-                    zoomiesSpeed,
-                    positionSpeed,
-                    assemblySpeed
-                )
             end
         end
     end
@@ -901,37 +1046,41 @@ local function processFrame()
     if visualCandidate and state.radiusVisible then
         radiusAdornment.Adornee = root
         radiusAdornment.CFrame = CFrame.new()
-        radiusAdornment.Radius = math.max(1, visualCandidate.radius)
+        radiusAdornment.Radius = visualCandidate.zoneRadius
         radiusAdornment.Visible = true
-        radiusAdornment.Color3 = visualCandidate.triggering
+        radiusAdornment.Color3 = visualCandidate.eta <= visualCandidate.window
+            and not visualCandidate.ballState.fired
             and Color3.fromRGB(255, 175, 70)
             or Color3.fromRGB(80, 205, 255)
 
-        local targetLabel =
-            visualCandidate.target == player.Name and "YOU" or "OTHER"
-
         zoneLabel.Text = string.format(
-            "T:%d | %s %s\nETA %.2f / %.2f | SPEED %.0f | R %.1f",
-            trackedCount,
-            visualCandidate.ball,
-            targetLabel,
+            "INCOMING %s | ETA %.2f / %.2f\nCLOSE %.0f | R %.1f | PING %.0f",
+            visualCandidate.ball.Name,
             visualCandidate.eta,
-            TRIGGER_TTI,
-            visualCandidate.speed,
-            visualCandidate.radius
+            visualCandidate.window,
+            visualCandidate.closingSpeed,
+            visualCandidate.zoneRadius,
+            visualCandidate.pingMs
         )
 
-        zoneLabel.TextColor3 = visualCandidate.triggering
+        zoneLabel.TextColor3 = visualCandidate.eta <= visualCandidate.window
+            and not visualCandidate.ballState.fired
             and Color3.fromRGB(255, 190, 75)
             or Color3.fromRGB(145, 190, 220)
     else
         radiusAdornment.Adornee = nil
         radiusAdornment.Visible = false
-        zoneLabel.Text = string.format("T:%d | tracking all real balls", trackedCount)
+        zoneLabel.Text = string.format(
+            "T:%d | INBOUND:%d | no active contact",
+            trackedCount,
+            targetedAtPlayer
+        )
         zoneLabel.TextColor3 = Color3.fromRGB(145, 160, 180)
     end
 
-    if actionCandidate and now - state.lastBlockAttempt >= RETRY_INTERVAL then
+    if actionCandidate
+        and now - state.lastBlockAttempt >= RETRY_INTERVAL
+        and not state.pendingFallback then
         local gateReason = getLocalGateReason()
 
         if gateReason then
@@ -940,22 +1089,21 @@ local function processFrame()
                 log("[AUTO PARRY] Waiting for local game gate:", gateReason)
                 copyReport()
             end
-        elseif not state.pendingFallback then
+        elseif now - (actionCandidate.ballState.lastAttempt or 0) >= RETRY_INTERVAL then
             state.lastBlockAttempt = now
 
             log(
-                "[AUTO PARRY] TTI TRIGGER",
+                "[AUTO PARRY] CONTACT-TIME TRIGGER",
                 "BALL=", actionCandidate.ball.Name,
                 "FROM=", actionCandidate.from,
                 "DIST=", string.format("%.2f", actionCandidate.distance),
                 "SPEED=", string.format("%.2f", actionCandidate.speed),
-                "SPEED_SOURCE=", actionCandidate.speedSource,
-                "ZOOMIES_SPEED=", string.format("%.2f", actionCandidate.zoomiesSpeed),
-                "POSITION_SPEED=", string.format("%.2f", actionCandidate.positionSpeed),
-                "ASSEMBLY_SPEED_DIAGNOSTIC=", string.format("%.2f", actionCandidate.assemblySpeed),
+                "CLOSING=", string.format("%.2f", actionCandidate.closingSpeed),
                 "ALIGN=", string.format("%.2f", actionCandidate.alignment),
-                "ETA=", string.format("%.3f", actionCandidate.eta),
-                "WINDOW=", string.format("%.2f", TRIGGER_TTI)
+                "ETA_CONTACT=", string.format("%.3f", actionCandidate.eta),
+                "WINDOW=", string.format("%.3f", actionCandidate.window),
+                "ZONE_RADIUS=", string.format("%.1f", actionCandidate.zoneRadius),
+                "PING_MS=", string.format("%.0f", actionCandidate.pingMs)
             )
 
             local result = attemptGameBlock(
@@ -985,18 +1133,16 @@ local function processFrame()
 
         if actionCandidate then
             state.lastStatus = string.format(
-                "Входящий мяч · ETA %.3f",
+                "Контакт через %.3f сек",
                 actionCandidate.eta
             )
-        elseif not visualCandidate then
-            state.lastStatus = "Отслеживание всех мячей"
-        elseif visualCandidate.target ~= player.Name then
-            state.lastStatus = "Ближайший мяч пока не нацелен на тебя"
-        else
+        elseif visualCandidate then
             state.lastStatus = string.format(
                 "Цель подтверждена · ETA %.3f",
                 visualCandidate.eta
             )
+        else
+            state.lastStatus = "Отслеживание всех мячей"
         end
 
         statusLabel.Text = state.lastStatus
@@ -1008,12 +1154,14 @@ log("[AUTO PARRY] Tracking every realBall in workspace.Balls")
 log("[AUTO PARRY] Block condition: target == LocalPlayer.Name")
 log("[AUTO PARRY] Primary velocity: ball.zoomies.VectorVelocity")
 log("[AUTO PARRY] Fallback velocity: measured Position delta")
-log("[AUTO PARRY] Trigger condition: Distance / Speed <= ", TRIGGER_TTI)
-log("[AUTO PARRY] Sphere radius: Speed * ", TRIGGER_TTI)
-log("[AUTO PARRY] No fixed hit radius, acceleration extrapolation or radius cap")
+log("[AUTO PARRY] Impact ETA uses radial relative velocity and CONTACT_RADIUS=", CONTACT_RADIUS)
+log("[AUTO PARRY] Speed- and ping-adjusted contact window; max zone radius=", MAX_VISUAL_RADIUS)
+log("[AUTO PARRY] Sphere is the exact contact-window boundary for the local target only")
 log("[AUTO PARRY] Executor path: targeted Block.Activated fn6 upvalue extraction")
 log("[AUTO PARRY] Game rejection does not consume the ball; retry stays armed")
 log("[AUTO PARRY] Loop: RunService.PreSimulation")
+log("[AUTO PARRY] Target metadata is debounced; sender changes do not rearm a flight")
+log("[AUTO PARRY] Pending input is installed before firesignal to catch synchronous animation confirmation")
 log("[AUTO PARRY] Press X or close the GUI to stop")
 
 copyReport()
