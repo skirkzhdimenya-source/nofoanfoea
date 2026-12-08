@@ -22,15 +22,15 @@ local CONTACT_RADIUS = 12
 local BASE_TRIGGER_TTI = 0.18
 local MIN_TRIGGER_TTI = 0.10
 local SPEED_WINDOW_REDUCTION = 0.0004
-local PING_WINDOW_FACTOR = 0.12
-local MAX_PING_BUFFER = 0.025
+local PING_WINDOW_FACTOR = 0.50
+local MAX_PING_BUFFER = 0.060
 local MAX_VISUAL_RADIUS = 48
 local MIN_CLOSING_SPEED = 7
 local TARGET_STABLE_TIME = 0.025
 local TARGET_STABLE_SAMPLES = 2
 
 local RETRY_INTERVAL = 0.15
-local FALLBACK_CONFIRM_WINDOW = 0.45
+local FALLBACK_CONFIRM_WINDOW = 0.55
 local DEBUG_INTERVAL = 0.16
 local POSITION_SAMPLE_MIN_DT = 0.012
 local POSITION_SAMPLE_MAX_DT = 0.25
@@ -38,6 +38,8 @@ local POSITION_SAMPLE_MAX_DT = 0.25
 local state = {
     alive = true,
     enabled = true,
+    stopping = false,
+    stopFinalized = false,
     connection = nil,
     characterConnection = nil,
     animationConnection = nil,
@@ -61,6 +63,7 @@ local state = {
 
 local ballStates = setmetatable({}, {__mode = "k"})
 local logs = {}
+local finalizeStop
 
 local function log(...)
     local values = {}
@@ -358,28 +361,60 @@ local function resolveGameBlockHandler()
     return false
 end
 
-local function markPendingAccepted(reason)
+local function markLocalInputAccepted(reason)
     local pending = state.pendingFallback
 
     if not pending then
+        log("[AUTO PARRY] Local parry animation observed without a tracked input")
+        copyReport()
         return
     end
 
-    local now = os.clock()
+    if pending.localAccepted then
+        return
+    end
 
-    pending.ballState.fired = true
-    pending.ballState.acceptedAt = now
-    pending.ballState.lastAttempt = now
+    pending.localAccepted = true
+    pending.localAcceptedAt = os.clock()
 
     log(
-        "[AUTO PARRY] INPUT ACCEPTED",
+        "[AUTO PARRY] LOCAL INPUT ANIMATION",
         "BALL=", pending.ballName,
-        "CONFIRM=", reason
+        "SOURCE=", reason,
+        "SERVER_CONFIRM=WAITING"
     )
 
-    state.pendingFallback = nil
-    state.lastStatus = "Блок принят игрой"
+    state.lastStatus = "Локальная анимация; жду сервер"
     copyReport()
+end
+
+local function markServerParrySuccess()
+    local pending = state.pendingFallback
+    local now = os.clock()
+
+    if pending then
+        pending.ballState.fired = true
+        pending.ballState.acceptedAt = now
+        pending.ballState.lastAttempt = now
+
+        log(
+            "[AUTO PARRY] SERVER PARRY CONFIRMED",
+            "BALL=", pending.ballName,
+            "LOCAL_ANIMATION=", pending.localAccepted == true,
+            "CONFIRM_DELAY=", string.format("%.3f", now - pending.at)
+        )
+
+        state.pendingFallback = nil
+        state.lastStatus = "Сервер подтвердил парирование"
+    else
+        log("[AUTO PARRY] ParrySuccess received without a pending automated input")
+    end
+
+    copyReport()
+
+    if state.stopping and finalizeStop then
+        finalizeStop()
+    end
 end
 
 local function attemptGameBlock(ball, ballState)
@@ -414,10 +449,10 @@ local function attemptGameBlock(ball, ballState)
 
         if accepted == true then
             if state.pendingFallback == pending then
-                markPendingAccepted("fn6-return")
+                markLocalInputAccepted("fn6-return")
             end
 
-            return "ACCEPTED"
+            return state.pendingFallback == pending and "PENDING_SERVER_CONFIRMATION" or "ACCEPTED"
         end
 
         if accepted == false then
@@ -501,13 +536,18 @@ local function getBallVelocity(ball, ballState, now)
     if ballState.lastPosition and ballState.lastPositionAt then
         local dt = now - ballState.lastPositionAt
 
-        if dt >= POSITION_SAMPLE_MIN_DT and dt <= POSITION_SAMPLE_MAX_DT then
-            observedVelocity = (position - ballState.lastPosition) / dt
-        end
-    end
+        if dt >= POSITION_SAMPLE_MIN_DT then
+            if dt <= POSITION_SAMPLE_MAX_DT then
+                observedVelocity = (position - ballState.lastPosition) / dt
+            end
 
-    ballState.lastPosition = position
-    ballState.lastPositionAt = now
+            ballState.lastPosition = position
+            ballState.lastPositionAt = now
+        end
+    else
+        ballState.lastPosition = position
+        ballState.lastPositionAt = now
+    end
 
     local zoomiesSpeed = zoomiesVelocity and zoomiesVelocity.Magnitude or 0
     local positionSpeed = observedVelocity and observedVelocity.Magnitude or 0
@@ -655,13 +695,13 @@ local function logBall(
     copyReport()
 end
 
-local function stop()
-    if not state.alive then
+finalizeStop = function()
+    if state.stopFinalized then
         return
     end
 
-    state.alive = false
-    state.enabled = false
+    state.stopFinalized = true
+    state.stopping = false
 
     local connections = {
         state.connection,
@@ -691,7 +731,76 @@ local function stop()
     G.__BALL_PARRY_AUTO = nil
     G.__BALL_PARRY_GUI = nil
 
-    gui:Destroy()
+    if gui then
+        gui:Destroy()
+    end
+end
+
+local function stop()
+    if not state.alive then
+        return
+    end
+
+    state.alive = false
+    state.enabled = false
+
+    local immediateConnections = {
+        state.connection,
+        state.characterConnection,
+        state.animationConnection,
+        state.inputConnection,
+        state.noobConnection,
+        state.m1Connection
+    }
+
+    for _, connection in ipairs(immediateConnections) do
+        if connection then
+            pcall(function()
+                connection:Disconnect()
+            end)
+        end
+    end
+
+    if radiusAdornment then
+        radiusAdornment.Visible = false
+    end
+
+    if state.pendingFallback then
+        state.stopping = true
+
+        log(
+            "[AUTO PARRY] Stop requested; keeping ParrySuccess listener for",
+            FALLBACK_CONFIRM_WINDOW,
+            "seconds"
+        )
+        copyReport()
+
+        task.delay(FALLBACK_CONFIRM_WINDOW, function()
+            if state.stopFinalized then
+                return
+            end
+
+            if state.pendingFallback then
+                local pending = state.pendingFallback
+
+                log(
+                    "[AUTO PARRY] STOPPED WITHOUT SERVER CONFIRMATION",
+                    "BALL=", pending.ballName,
+                    "LOCAL_ANIMATION=", pending.localAccepted == true,
+                    "WAITED=", string.format("%.3f", os.clock() - pending.at)
+                )
+
+                state.pendingFallback = nil
+                copyReport()
+            end
+
+            if finalizeStop then
+                finalizeStop()
+            end
+        end)
+    else
+        finalizeStop()
+    end
 end
 
 G.__BALL_PARRY_AUTO = state
@@ -716,7 +825,7 @@ local successRemote = remotes and remotes:FindFirstChild("ParrySuccess")
 
 if successRemote and successRemote:IsA("RemoteEvent") then
     state.successConnection = successRemote.OnClientEvent:Connect(function(...)
-        if not state.alive then
+        if not state.alive and not state.stopping then
             return
         end
 
@@ -728,8 +837,7 @@ if successRemote and successRemote:IsA("RemoteEvent") then
         end
 
         log("[AUTO PARRY] ParrySuccess received", table.concat(values, " | "))
-        markPendingAccepted("ParrySuccess")
-        copyReport()
+        markServerParrySuccess()
     end)
 end
 
@@ -788,7 +896,7 @@ local function bindCharacter(character)
         end
 
         log("[AUTO PARRY] Local parry animation observed")
-        markPendingAccepted("ParryAnimation")
+        markLocalInputAccepted("ParryAnimation")
         copyReport()
     end)
 end
@@ -879,8 +987,10 @@ local function processFrame()
         state.pendingFallback = nil
 
         log(
-            "[AUTO PARRY] Input was not confirmed; retry unlocked",
-            "BALL=", pending.ballName
+            "[AUTO PARRY] SERVER CONFIRMATION TIMEOUT",
+            "BALL=", pending.ballName,
+            "LOCAL_ANIMATION=", pending.localAccepted == true,
+            "RETRY_UNLOCKED=true"
         )
         copyReport()
     end
@@ -1054,7 +1164,7 @@ local function processFrame()
             or Color3.fromRGB(80, 205, 255)
 
         zoneLabel.Text = string.format(
-            "INCOMING %s | ETA %.2f / %.2f\nCLOSE %.0f | R %.1f | PING %.0f",
+            "TRIGGER SHELL %s | ETA %.2f / %.2f\nCLOSE %.0f | R %.1f | PING %.0f",
             visualCandidate.ball.Name,
             visualCandidate.eta,
             visualCandidate.window,
@@ -1155,8 +1265,9 @@ log("[AUTO PARRY] Block condition: target == LocalPlayer.Name")
 log("[AUTO PARRY] Primary velocity: ball.zoomies.VectorVelocity")
 log("[AUTO PARRY] Fallback velocity: measured Position delta")
 log("[AUTO PARRY] Impact ETA uses radial relative velocity and CONTACT_RADIUS=", CONTACT_RADIUS)
-log("[AUTO PARRY] Speed- and ping-adjusted contact window; max zone radius=", MAX_VISUAL_RADIUS)
-log("[AUTO PARRY] Sphere is the exact contact-window boundary for the local target only")
+log("[AUTO PARRY] Ping compensation uses half the measured Data Ping RTT; cap=", MAX_PING_BUFFER)
+log("[AUTO PARRY] Sphere is a predicted trigger-time shell, NOT the server parry hitbox")
+log("[AUTO PARRY] Server ParrySuccess is the only confirmation that consumes a ball")
 log("[AUTO PARRY] Executor path: targeted Block.Activated fn6 upvalue extraction")
 log("[AUTO PARRY] Game rejection does not consume the ball; retry stays armed")
 log("[AUTO PARRY] Loop: RunService.PreSimulation")
