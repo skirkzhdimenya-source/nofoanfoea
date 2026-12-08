@@ -41,6 +41,8 @@ local state = {
     lastHandlerResolve = 0,
     lastBlockAttempt = 0,
     pendingFallback = nil,
+    m1Stopped = false,
+    lastGateLog = 0,
     visualCandidate = nil,
     lastStatus = "Ожидание мяча",
     lastUiUpdate = 0,
@@ -669,7 +671,9 @@ local m1StopRemote = remotes and remotes:FindFirstChild("M1Stop")
 
 if m1StopRemote and m1StopRemote:IsA("BindableEvent") then
     state.m1Connection = m1StopRemote.Event:Connect(function(value)
-        if value == true then
+        state.m1Stopped = value == true
+
+        if state.m1Stopped then
             log("[AUTO PARRY] Game M1Stop gate active")
         else
             log("[AUTO PARRY] Game M1Stop gate cleared")
@@ -718,6 +722,33 @@ end)
 
 if player.Character then
     task.spawn(bindCharacter, player.Character)
+end
+
+local function getLocalGateReason()
+    local character = player.Character
+
+    if state.m1Stopped then
+        return "M1STOP"
+    end
+
+    if character and character:GetAttribute("Stunned") then
+        return "STUNNED"
+    end
+
+    if character and character:GetAttribute("DoNotParry") then
+        return "DO_NOT_PARRY"
+    end
+
+    if player:GetAttribute("CurrentlyEquippedSword") == "COAL" then
+        return "COAL_SWORD"
+    end
+
+    if player:GetAttribute("LobbyParry")
+        and player:GetAttribute("InLobbyParryCooldown") then
+        return "LOBBY_COOLDOWN"
+    end
+
+    return nil
 end
 
 local function processFrame()
@@ -901,7 +932,15 @@ local function processFrame()
     end
 
     if actionCandidate and now - state.lastBlockAttempt >= RETRY_INTERVAL then
-        if not state.pendingFallback then
+        local gateReason = getLocalGateReason()
+
+        if gateReason then
+            if now - state.lastGateLog >= 0.35 then
+                state.lastGateLog = now
+                log("[AUTO PARRY] Waiting for local game gate:", gateReason)
+                copyReport()
+            end
+        elseif not state.pendingFallback then
             state.lastBlockAttempt = now
 
             log(
