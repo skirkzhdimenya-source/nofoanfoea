@@ -49,7 +49,8 @@ local state = {
     lastInputAcceptedAt = 0,
     lastParrySuccessAt = 0,
     lastStatus = "Поиск входящих мячей",
-    lastUpdate = 0
+    lastUpdate = 0,
+    visualCandidate = nil
 }
 
 local logs = {}
@@ -81,7 +82,7 @@ gui.DisplayOrder = 999
 gui.Parent = player:WaitForChild("PlayerGui")
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(245, 151)
+frame.Size = UDim2.fromOffset(245, 171)
 frame.Position = UDim2.new(1, -265, 0, 100)
 frame.BackgroundColor3 = Color3.fromRGB(25, 28, 38)
 frame.BorderSizePixel = 0
@@ -145,7 +146,7 @@ local radiusButton = makeButton(
 
 local statusLabel = Instance.new("TextLabel")
 statusLabel.Size = UDim2.new(1, -24, 0, 20)
-statusLabel.Position = UDim2.fromOffset(12, 119)
+statusLabel.Position = UDim2.fromOffset(12, 116)
 statusLabel.BackgroundTransparency = 1
 statusLabel.Text = state.lastStatus
 statusLabel.TextColor3 = Color3.fromRGB(185, 195, 210)
@@ -153,6 +154,17 @@ statusLabel.TextSize = 11
 statusLabel.Font = Enum.Font.Gotham
 statusLabel.TextXAlignment = Enum.TextXAlignment.Left
 statusLabel.Parent = frame
+
+local zoneLabel = Instance.new("TextLabel")
+zoneLabel.Size = UDim2.new(1, -24, 0, 18)
+zoneLabel.Position = UDim2.fromOffset(12, 140)
+zoneLabel.BackgroundTransparency = 1
+zoneLabel.Text = "ЗОНА: ожидание мяча"
+zoneLabel.TextColor3 = Color3.fromRGB(145, 190, 220)
+zoneLabel.TextSize = 10
+zoneLabel.Font = Enum.Font.Gotham
+zoneLabel.TextXAlignment = Enum.TextXAlignment.Left
+zoneLabel.Parent = frame
 
 local radiusAdornment = Instance.new("SphereHandleAdornment")
 radiusAdornment.Name = "AutoParryRadius"
@@ -170,7 +182,7 @@ state.radiusVisible = true
 
 local function setRadiusVisible(value)
     state.radiusVisible = value
-    radiusAdornment.Visible = value
+    radiusAdornment.Visible = value and state.visualCandidate ~= nil
     radiusButton.Text = value and "РАДИУС: ВКЛ" or "РАДИУС: ВЫКЛ"
     radiusButton.BackgroundColor3 = value
         and Color3.fromRGB(45, 95, 135)
@@ -588,8 +600,28 @@ local function predict(ball, root, st, now)
         accelerationSamples = st.accelerationStableSamples or 0,
         distanceClosing = st.distanceClosing or 0,
         distanceClosingSamples = st.distanceClosingSamples or 0,
-        contactSource = contactSource
+        contactSource = contactSource,
+        relative = relative,
+        relativeVelocity = velocity
     }
+end
+
+local function getDynamicTriggerRadius(info, effectiveContactLimit)
+    if info.contact <= 0 then
+        return HIT_RADIUS
+    end
+
+    local predictedClosing = (info.distance - HIT_RADIUS) / info.contact
+
+    if predictedClosing <= 0 then
+        return HIT_RADIUS
+    end
+
+    return math.clamp(
+        HIT_RADIUS + predictedClosing * effectiveContactLimit,
+        HIT_RADIUS,
+        MAX_DISTANCE
+    )
 end
 
 local function debugCandidate(ball, info, target, from, reason, st, now)
@@ -664,6 +696,27 @@ local function processBall(ball, root, now)
 
     if not info or info.distance > MAX_DISTANCE then
         return
+    end
+
+    local effectiveContactLimit = math.clamp(
+        CONTACT_LIMIT * (info.speed / SPEED_FOR_FULL_CONTACT_LIMIT),
+        MIN_CONTACT_LIMIT,
+        CONTACT_LIMIT
+    )
+
+    if target == player.Name and info.contact < math.huge then
+        local visualRadius = getDynamicTriggerRadius(info, effectiveContactLimit)
+        local visualScore = info.contact
+
+        if not state.visualCandidate
+            or visualScore < state.visualCandidate.score then
+            state.visualCandidate = {
+                radius = visualRadius,
+                score = visualScore,
+                ball = ball.Name,
+                triggering = info.contact <= effectiveContactLimit
+            }
+        end
     end
 
     if st.fired then
@@ -772,16 +825,6 @@ local function processBall(ball, root, now)
         debugCandidate(ball, info, target, from, "NO_PREDICTED_INTERSECTION", st, now)
         return
     end
-
-    if info.distance <= HIT_RADIUS then
-        radiusAdornment.Color3 = Color3.fromRGB(255, 190, 75)
-    end
-
-    local effectiveContactLimit = math.clamp(
-        CONTACT_LIMIT * (info.speed / SPEED_FOR_FULL_CONTACT_LIMIT),
-        MIN_CONTACT_LIMIT,
-        CONTACT_LIMIT
-    )
 
     if info.contact > effectiveContactLimit then
         debugCandidate(
@@ -916,18 +959,20 @@ state.heartbeat = RunService.Heartbeat:Connect(function()
     local character = player.Character
     local root = character and character:FindFirstChild("HumanoidRootPart")
 
-    radiusAdornment.Radius = HIT_RADIUS
-    radiusAdornment.Adornee = state.radiusVisible and root or nil
+    state.visualCandidate = nil
+    radiusAdornment.Adornee = nil
+    radiusAdornment.Visible = false
 
     if not state.enabled then
+        zoneLabel.Text = "ЗОНА: автоблок выключен"
         return
     end
 
     local ballsFolder = workspace:FindFirstChild("Balls")
-    radiusAdornment.Color3 = Color3.fromRGB(80, 205, 255)
 
     if not root or not ballsFolder then
         state.lastStatus = "Ожидание персонажа / мяча"
+        zoneLabel.Text = "ЗОНА: ожидание персонажа / мяча"
         return
     end
 
@@ -937,5 +982,27 @@ state.heartbeat = RunService.Heartbeat:Connect(function()
         if not ok then
             log("[AUTO PARRY] Detection error:", err)
         end
+    end
+
+    local visual = state.visualCandidate
+
+    if visual then
+        radiusAdornment.Radius = visual.radius
+        radiusAdornment.Color3 = visual.triggering
+            and Color3.fromRGB(255, 190, 75)
+            or Color3.fromRGB(80, 205, 255)
+        radiusAdornment.Adornee = state.radiusVisible and root or nil
+        radiusAdornment.Visible = state.radiusVisible
+        zoneLabel.Text = string.format(
+            "ЗОНА: %.1f studs · %s",
+            visual.radius,
+            visual.ball
+        )
+        zoneLabel.TextColor3 = visual.triggering
+            and Color3.fromRGB(255, 190, 75)
+            or Color3.fromRGB(145, 190, 220)
+    else
+        zoneLabel.Text = "ЗОНА: нет предсказанного контакта"
+        zoneLabel.TextColor3 = Color3.fromRGB(145, 160, 180)
     end
 end)
