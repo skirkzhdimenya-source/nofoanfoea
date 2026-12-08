@@ -388,6 +388,25 @@ local function markLocalInputAccepted(reason)
     copyReport()
 end
 
+local function getRecentMinimumDistance(ballState, now, maxAge)
+    local history = ballState.distanceHistory
+
+    if not history then
+        return math.huge
+    end
+
+    local minimum = math.huge
+    local cutoff = now - maxAge
+
+    for _, sample in ipairs(history) do
+        if sample.at >= cutoff then
+            minimum = math.min(minimum, sample.distance)
+        end
+    end
+
+    return minimum
+end
+
 local function markServerParrySuccess()
     local pending = state.pendingFallback
     local now = os.clock()
@@ -397,11 +416,19 @@ local function markServerParrySuccess()
         pending.ballState.acceptedAt = now
         pending.ballState.lastAttempt = now
 
+        local minimumDistance =
+            getRecentMinimumDistance(pending.ballState, now, 0.5)
+
         log(
             "[AUTO PARRY] SERVER PARRY CONFIRMED",
             "BALL=", pending.ballName,
             "LOCAL_ANIMATION=", pending.localAccepted == true,
-            "CONFIRM_DELAY=", string.format("%.3f", now - pending.at)
+            "CONFIRM_DELAY=", string.format("%.3f", now - pending.at),
+            "TRIGGER_DIST=", pending.triggerDistance and string.format("%.2f", pending.triggerDistance) or "NA",
+            "TRIGGER_CLOSING=", pending.triggerClosing and string.format("%.2f", pending.triggerClosing) or "NA",
+            "TRIGGER_ETA=", pending.triggerEta and string.format("%.3f", pending.triggerEta) or "NA",
+            "TRIGGER_ZONE=", pending.triggerZoneRadius and string.format("%.1f", pending.triggerZoneRadius) or "NA",
+            "MIN_DIST_500MS=", minimumDistance == math.huge and "NA" or string.format("%.2f", minimumDistance)
         )
 
         state.pendingFallback = nil
@@ -417,7 +444,7 @@ local function markServerParrySuccess()
     end
 end
 
-local function attemptGameBlock(ball, ballState)
+local function attemptGameBlock(ball, ballState, candidate)
     resolveGameBlockHandler()
 
     if state.pendingFallback then
@@ -427,7 +454,11 @@ local function attemptGameBlock(ball, ballState)
     local pending = {
         ballState = ballState,
         ballName = ball.Name,
-        at = os.clock()
+        at = os.clock(),
+        triggerDistance = candidate and candidate.distance or nil,
+        triggerClosing = candidate and candidate.closingSpeed or nil,
+        triggerEta = candidate and candidate.eta or nil,
+        triggerZoneRadius = candidate and candidate.zoneRadius or nil
     }
 
     state.pendingFallback = pending
@@ -787,6 +818,11 @@ local function stop()
                     "[AUTO PARRY] STOPPED WITHOUT SERVER CONFIRMATION",
                     "BALL=", pending.ballName,
                     "LOCAL_ANIMATION=", pending.localAccepted == true,
+                    "TRIGGER_DIST=", pending.triggerDistance and string.format("%.2f", pending.triggerDistance) or "NA",
+                    "MIN_DIST_800MS=", (function()
+                        local value = getRecentMinimumDistance(pending.ballState, os.clock(), 0.8)
+                        return value == math.huge and "NA" or string.format("%.2f", value)
+                    end)(),
                     "WAITED=", string.format("%.3f", os.clock() - pending.at)
                 )
 
@@ -986,10 +1022,17 @@ local function processFrame()
         pending.ballState.lastAttempt = now
         state.pendingFallback = nil
 
+        local minimumDistance =
+            getRecentMinimumDistance(pending.ballState, now, 0.8)
+
         log(
             "[AUTO PARRY] SERVER CONFIRMATION TIMEOUT",
             "BALL=", pending.ballName,
             "LOCAL_ANIMATION=", pending.localAccepted == true,
+            "TRIGGER_DIST=", pending.triggerDistance and string.format("%.2f", pending.triggerDistance) or "NA",
+            "TRIGGER_CLOSING=", pending.triggerClosing and string.format("%.2f", pending.triggerClosing) or "NA",
+            "TRIGGER_ETA=", pending.triggerEta and string.format("%.3f", pending.triggerEta) or "NA",
+            "MIN_DIST_800MS=", minimumDistance == math.huge and "NA" or string.format("%.2f", minimumDistance),
             "RETRY_UNLOCKED=true"
         )
         copyReport()
@@ -1037,6 +1080,19 @@ local function processFrame()
 
             local offset = ball.Position - root.Position
             local distance = offset.Magnitude
+
+            ballState.distanceHistory = ballState.distanceHistory or {}
+            local distanceHistory = ballState.distanceHistory
+            distanceHistory[#distanceHistory + 1] = {
+                at = now,
+                distance = distance
+            }
+
+            while distanceHistory[1]
+                and now - distanceHistory[1].at > 0.8 do
+                table.remove(distanceHistory, 1)
+            end
+
             local toPlayer = distance > 0.001 and -offset.Unit or Vector3.zero
 
             local relativeVelocity = velocity - rootVelocity
@@ -1218,7 +1274,8 @@ local function processFrame()
 
             local result = attemptGameBlock(
                 actionCandidate.ball,
-                actionCandidate.ballState
+                actionCandidate.ballState,
+                actionCandidate
             )
 
             if result == "REJECTED" then
