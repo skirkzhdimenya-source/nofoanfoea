@@ -531,20 +531,13 @@ local function predict(ball, root, st, now)
 
     local centerETA = closing > 0 and distance / closing or math.huge
     local missDistance = distance
-    local contactTime = distance <= HIT_RADIUS and 0 or math.huge
-    local contactSource = distance <= HIT_RADIUS and "INSIDE_RADIUS" or "TRAJECTORY"
 
-    local distanceTrendContact = math.huge
+    local trajectoryContact = math.huge
+    local contactSource = "TRAJECTORY"
 
-    if (st.distanceClosingSamples or 0) >= TREND_REQUIRED_SAMPLES
-        and (st.distanceClosing or 0) > MIN_CLOSING_SPEED then
-        distanceTrendContact =
-            math.max(0, distance - HIT_RADIUS) / st.distanceClosing
-
-        if distanceTrendContact < contactTime then
-            contactTime = distanceTrendContact
-            contactSource = "DISTANCE_TREND"
-        end
+    if distance <= HIT_RADIUS then
+        trajectoryContact = 0
+        contactSource = "INSIDE_RADIUS"
     end
 
     local previousTime = 0
@@ -561,7 +554,7 @@ local function predict(ball, root, st, now)
             missDistance = predictedDistance
         end
 
-        if contactTime == math.huge
+        if trajectoryContact == math.huge
             and previousDistance > HIT_RADIUS
             and predictedDistance <= HIT_RADIUS then
 
@@ -582,11 +575,26 @@ local function predict(ball, root, st, now)
                 end
             end
 
-            contactTime = high
+            trajectoryContact = high
         end
 
         previousTime = t
         previousDistance = predictedDistance
+    end
+
+    local distanceTrendContact = math.huge
+
+    if (st.distanceClosingSamples or 0) >= TREND_REQUIRED_SAMPLES
+        and (st.distanceClosing or 0) > MIN_CLOSING_SPEED then
+        distanceTrendContact =
+            math.max(0, distance - HIT_RADIUS) / st.distanceClosing
+    end
+
+    local contactTime = trajectoryContact
+
+    if contactTime == math.huge and distanceTrendContact < math.huge then
+        contactTime = distanceTrendContact
+        contactSource = "DISTANCE_TREND"
     end
 
     return {
@@ -596,6 +604,8 @@ local function predict(ball, root, st, now)
         centerETA = centerETA,
         miss = missDistance,
         contact = contactTime,
+        trajectoryContact = trajectoryContact,
+        distanceTrendContact = distanceTrendContact,
         acceleration = accelerationMagnitude,
         accelerationSamples = st.accelerationStableSamples or 0,
         distanceClosing = st.distanceClosing or 0,
@@ -676,6 +686,8 @@ local function debugCandidate(ball, info, target, from, reason, st, now)
         "SOURCE=", info.contactSource,
         "CENTER_ETA=", string.format("%.3f", info.centerETA),
         "CONTACT=", string.format("%.3f", info.contact),
+        "TRAJ_CONTACT=", info.trajectoryContact == math.huge and "inf" or string.format("%.3f", info.trajectoryContact),
+        "TREND_CONTACT=", info.distanceTrendContact == math.huge and "inf" or string.format("%.3f", info.distanceTrendContact),
         "LIMIT=", string.format("%.3f", math.clamp(
             CONTACT_LIMIT * (info.speed / SPEED_FOR_FULL_CONTACT_LIMIT),
             MIN_CONTACT_LIMIT,
@@ -905,6 +917,8 @@ local function processBall(ball, root, now)
         "SOURCE=", info.contactSource,
         "CENTER_ETA=", string.format("%.3f", info.centerETA),
         "CONTACT=", string.format("%.3f", info.contact),
+        "TRAJ_CONTACT=", info.trajectoryContact == math.huge and "inf" or string.format("%.3f", info.trajectoryContact),
+        "TREND_CONTACT=", info.distanceTrendContact == math.huge and "inf" or string.format("%.3f", info.distanceTrendContact),
         "LIMIT=", string.format("%.3f", effectiveContactLimit),
         "MISS=", string.format("%.2f", info.miss)
     )
