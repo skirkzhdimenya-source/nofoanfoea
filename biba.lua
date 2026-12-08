@@ -465,19 +465,31 @@ local function getBallVelocity(ball, ballState, now)
     ballState.lastPosition = position
     ballState.lastPositionAt = now
 
-    if zoomiesVelocity and zoomiesVelocity.Magnitude > 0.5 then
-        return zoomiesVelocity, zoomiesVelocity.Magnitude, "ZOOMIES"
+    local zoomiesSpeed = zoomiesVelocity and zoomiesVelocity.Magnitude or 0
+    local positionSpeed = observedVelocity and observedVelocity.Magnitude or 0
+    local assemblySpeed = 0
+
+    local assemblyOk, assemblyVelocity = pcall(function()
+        return ball.AssemblyLinearVelocity
+    end)
+
+    if assemblyOk and typeof(assemblyVelocity) == "Vector3" then
+        assemblySpeed = assemblyVelocity.Magnitude
     end
 
-    if observedVelocity and observedVelocity.Magnitude > 0.5 then
-        return observedVelocity, observedVelocity.Magnitude, "POSITION_DELTA"
+    if zoomiesVelocity and zoomiesSpeed > 0.5 then
+        return zoomiesVelocity, zoomiesSpeed, "ZOOMIES", zoomiesSpeed, positionSpeed, assemblySpeed
+    end
+
+    if observedVelocity and positionSpeed > 0.5 then
+        return observedVelocity, positionSpeed, "POSITION_DELTA", zoomiesSpeed, positionSpeed, assemblySpeed
     end
 
     if zoomiesVelocity then
-        return zoomiesVelocity, zoomiesVelocity.Magnitude, "ZOOMIES_ZERO"
+        return zoomiesVelocity, zoomiesSpeed, "ZOOMIES_ZERO", zoomiesSpeed, positionSpeed, assemblySpeed
     end
 
-    return Vector3.zero, 0, "NO_SPEED"
+    return Vector3.zero, 0, "NO_SPEED", zoomiesSpeed, positionSpeed, assemblySpeed
 end
 
 local function getBallState(ball, target, from)
@@ -533,7 +545,7 @@ local function getBallState(ball, target, from)
     return ballState
 end
 
-local function logBall(ball, target, from, distance, speed, eta, source, alignment, reason, ballState)
+local function logBall(ball, target, from, distance, speed, eta, source, alignment, reason, ballState, zoomiesSpeed, positionSpeed, assemblySpeed)
     local now = os.clock()
 
     if now - ballState.lastDebug < DEBUG_INTERVAL then
@@ -550,6 +562,9 @@ local function logBall(ball, target, from, distance, speed, eta, source, alignme
         "DIST=", string.format("%.2f", distance),
         "SPEED=", string.format("%.2f", speed),
         "SPEED_SOURCE=", source,
+        "ZOOMIES_SPEED=", string.format("%.2f", zoomiesSpeed),
+        "POSITION_SPEED=", string.format("%.2f", positionSpeed),
+        "ASSEMBLY_SPEED_DIAGNOSTIC=", string.format("%.2f", assemblySpeed),
         "ALIGN=", string.format("%.2f", alignment),
         "ETA=", eta == math.huge and "inf" or string.format("%.3f", eta),
         "WINDOW=", string.format("%.2f", TRIGGER_TTI),
@@ -753,7 +768,7 @@ local function processFrame()
             local from = ball:GetAttribute("from")
             local ballState = getBallState(ball, target, from)
 
-            local velocity, speed, speedSource =
+            local velocity, speed, speedSource, zoomiesSpeed, positionSpeed, assemblySpeed =
                 getBallVelocity(ball, ballState, now)
 
             local offset = ball.Position - root.Position
@@ -804,6 +819,9 @@ local function processFrame()
                             distance = distance,
                             speed = speed,
                             speedSource = speedSource,
+                            zoomiesSpeed = zoomiesSpeed,
+                            positionSpeed = positionSpeed,
+                            assemblySpeed = assemblySpeed,
                             alignment = alignment,
                             from = from
                         }
@@ -822,7 +840,10 @@ local function processFrame()
                     speedSource,
                     alignment,
                     reason,
-                    ballState
+                    ballState,
+                    zoomiesSpeed,
+                    positionSpeed,
+                    assemblySpeed
                 )
             elseif target == player.Name and speed <= 0.5 then
                 logBall(
@@ -835,7 +856,10 @@ local function processFrame()
                     speedSource,
                     alignment,
                     "NO_VALID_SPEED",
-                    ballState
+                    ballState,
+                    zoomiesSpeed,
+                    positionSpeed,
+                    assemblySpeed
                 )
             end
         end
@@ -887,6 +911,9 @@ local function processFrame()
                 "DIST=", string.format("%.2f", actionCandidate.distance),
                 "SPEED=", string.format("%.2f", actionCandidate.speed),
                 "SPEED_SOURCE=", actionCandidate.speedSource,
+                "ZOOMIES_SPEED=", string.format("%.2f", actionCandidate.zoomiesSpeed),
+                "POSITION_SPEED=", string.format("%.2f", actionCandidate.positionSpeed),
+                "ASSEMBLY_SPEED_DIAGNOSTIC=", string.format("%.2f", actionCandidate.assemblySpeed),
                 "ALIGN=", string.format("%.2f", actionCandidate.alignment),
                 "ETA=", string.format("%.3f", actionCandidate.eta),
                 "WINDOW=", string.format("%.2f", TRIGGER_TTI)
