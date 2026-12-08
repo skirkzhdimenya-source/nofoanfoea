@@ -498,9 +498,7 @@ local function predict(ball, root, st, now)
     local relative = ball.Position - root.Position
     local distance = relative.Magnitude
 
-    if distance <= 0 then
-        return nil
-    end
+    if distance <= 0 then return nil end
 
     local velocity =
         ball.AssemblyLinearVelocity - root.AssemblyLinearVelocity
@@ -510,8 +508,7 @@ local function predict(ball, root, st, now)
         st.sampleTime = now
         st.sampleDistance = distance
         st.acceleration = Vector3.zero
-        st.lastMeasuredAcceleration = nil
-        st.accelerationStableSamples = 0
+        st.accelerationSamples = 0
     elseif now - st.sampleTime >= ACCEL_SAMPLE_INTERVAL then
         local dt = now - st.sampleTime
 
@@ -543,7 +540,6 @@ local function predict(ball, root, st, now)
 
             local measuredAcceleration =
                 (velocity - previousVelocity) / dt
-
             local measuredMagnitude = measuredAcceleration.Magnitude
 
             if measuredMagnitude > MAX_ACCELERATION then
@@ -553,8 +549,8 @@ local function predict(ball, root, st, now)
             end
 
             if discontinuity then
-                st.acceleration = measuredAcceleration
-                st.accelerationStableSamples = 1
+                st.acceleration = Vector3.zero
+                st.accelerationSamples = 0
             else
                 st.acceleration =
                     (st.acceleration or Vector3.zero):Lerp(
@@ -562,24 +558,13 @@ local function predict(ball, root, st, now)
                         ACCEL_SMOOTHING
                     )
 
-                local previousMeasured = st.lastMeasuredAcceleration
-
                 if measuredMagnitude >= ACCEL_MIN_MAGNITUDE then
-                    if previousMeasured
-                        and previousMeasured.Magnitude >= ACCEL_MIN_MAGNITUDE
-                        and previousMeasured.Unit:Dot(measuredAcceleration.Unit)
-                            >= ACCEL_DIRECTION_DOT then
-                        st.accelerationStableSamples =
-                            (st.accelerationStableSamples or 0) + 1
-                    else
-                        st.accelerationStableSamples = 1
-                    end
+                    st.accelerationSamples =
+                        (st.accelerationSamples or 0) + 1
                 else
-                    st.accelerationStableSamples = 0
+                    st.accelerationSamples = 0
                 end
             end
-
-            st.lastMeasuredAcceleration = measuredAcceleration
         end
 
         st.sampleVelocity = velocity
@@ -591,28 +576,30 @@ local function predict(ball, root, st, now)
 
     local acceleration = st.acceleration or Vector3.zero
     local accelerationMagnitude = acceleration.Magnitude
-
-    local speedSquared = velocity:Dot(velocity)
-    local speed = math.sqrt(speedSquared)
+    local speed = velocity.Magnitude
     local closing = -relative.Unit:Dot(velocity)
-
     local centerETA = closing > 0 and distance / closing or math.huge
     local missDistance = distance
 
     local trajectoryContact = math.huge
-    local contactSource = "TRAJECTORY"
+    local contactSource = "NO_INBOUND_INTERSECTION"
 
     if distance <= HIT_RADIUS then
-        trajectoryContact = 0
-        contactSource = "INSIDE_RADIUS"
+        if closing > MIN_CLOSING_SPEED then
+            trajectoryContact = 0
+            contactSource = "INSIDE_RADIUS"
+        else
+            contactSource = "INSIDE_NOT_APPROACHING"
+        end
     end
 
+    local wasOutside = distance > HIT_RADIUS
     local previousTime = 0
     local previousDistance = distance
     local steps = math.ceil(PREDICTION_HORIZON / PREDICTION_STEP)
 
-    for i = 1, steps do
-        local t = math.min(i * PREDICTION_STEP, PREDICTION_HORIZON)
+    for stepIndex = 1, steps do
+        local t = math.min(stepIndex * PREDICTION_STEP, PREDICTION_HORIZON)
         local predictedPosition =
             relative + velocity * t + acceleration * (0.5 * t * t)
         local predictedDistance = predictedPosition.Magnitude
@@ -621,10 +608,9 @@ local function predict(ball, root, st, now)
             missDistance = predictedDistance
         end
 
-        if trajectoryContact == math.huge
-            and previousDistance > HIT_RADIUS
-            and predictedDistance <= HIT_RADIUS then
-
+        if predictedDistance > HIT_RADIUS then
+            wasOutside = true
+        elseif wasOutside and trajectoryContact == math.huge then
             local low = previousTime
             local high = t
 
@@ -643,6 +629,7 @@ local function predict(ball, root, st, now)
             end
 
             trajectoryContact = high
+            contactSource = "TRAJECTORY"
         end
 
         previousTime = t
@@ -658,24 +645,17 @@ local function predict(ball, root, st, now)
             math.max(0, distance - HIT_RADIUS) / st.distanceClosing
     end
 
-    local contactTime = trajectoryContact
-
-    if distanceTrendContact < contactTime then
-        contactTime = distanceTrendContact
-        contactSource = "DISTANCE_TREND"
-    end
-
     return {
         distance = distance,
         speed = speed,
         closing = closing,
         centerETA = centerETA,
         miss = missDistance,
-        contact = contactTime,
+        contact = trajectoryContact,
         trajectoryContact = trajectoryContact,
         distanceTrendContact = distanceTrendContact,
         acceleration = accelerationMagnitude,
-        accelerationSamples = st.accelerationStableSamples or 0,
+        accelerationSamples = st.accelerationSamples or 0,
         distanceClosing = st.distanceClosing or 0,
         distanceClosingSamples = st.distanceClosingSamples or 0,
         distanceTrendRaw = st.distanceTrendRaw or 0,
@@ -684,54 +664,6 @@ local function predict(ball, root, st, now)
         relativeVelocity = velocity,
         relativeAcceleration = acceleration
     }
-end
-
-local function getDynamicTriggerRadius(info, effectiveContactLimit)
-    if info.contactSource == "INSIDE_RADIUS" then
-        return HIT_RADIUS
-    end
-
-    if info.contactSource == "DISTANCE_TREND" then
-        return math.clamp(
-            HIT_RADIUS + math.max(0, info.distanceClosing) * effectiveContactLimit,
-            HIT_RADIUS,
-            MAX_DISTANCE
-        )
-    end
-
-    local relative = info.relative
-    local velocity = info.relativeVelocity
-    local acceleration = info.relativeAcceleration
-
-    if not relative or relative.Magnitude <= 0 then
-        return HIT_RADIUS
-    end
-
-    local direction = relative.Unit
-    local radius = HIT_RADIUS
-    local steps = math.ceil(effectiveContactLimit / PREDICTION_STEP)
-
-    for i = 1, steps do
-        local t = math.min(i * PREDICTION_STEP, effectiveContactLimit)
-        local displacement =
-            velocity * t + acceleration * (0.5 * t * t)
-        local along = displacement:Dot(direction)
-        local perpendicularSquared = math.max(
-            0,
-            displacement:Dot(displacement) - along * along
-        )
-
-        if perpendicularSquared <= HIT_RADIUS * HIT_RADIUS then
-            local candidateRadius =
-                -along + math.sqrt(HIT_RADIUS * HIT_RADIUS - perpendicularSquared)
-
-            if candidateRadius > radius then
-                radius = candidateRadius
-            end
-        end
-    end
-
-    return math.clamp(radius, HIT_RADIUS, MAX_DISTANCE)
 end
 
 local function debugCandidate(ball, info, target, from, reason, st, now)
@@ -801,37 +733,11 @@ local function processBall(ball, root, now)
     local fromChanged = st.predictFrom ~= from
 
     if targetChanged then
-        st.sampleVelocity = nil
-        st.sampleTime = nil
-        st.acceleration = Vector3.zero
-        st.lastMeasuredAcceleration = nil
-        st.accelerationStableSamples = 0
-        st.distanceHistory = {}
-        st.lastDistanceHistoryTime = nil
-        st.distanceClosing = 0
-        st.distanceClosingSamples = 0
-        st.distanceTrendRaw = 0
-        st.distanceNonClosingSince = nil
-    elseif fromChanged then
-        st.sampleVelocity = nil
-        st.sampleTime = nil
-        st.acceleration = Vector3.zero
-        st.lastMeasuredAcceleration = nil
-        st.accelerationStableSamples = 0
+        st.lastTargetChangeAt = now
+    end
 
-        local history = st.distanceHistory or {}
-
-        while #history > 2 do
-            table.remove(history, 1)
-        end
-
-        st.distanceHistory = history
-        st.lastDistanceHistoryTime =
-            history[#history] and history[#history].time or nil
-        st.distanceClosing = 0
-        st.distanceClosingSamples = #history
-        st.distanceTrendRaw = 0
-        st.distanceNonClosingSince = nil
+    if fromChanged then
+        st.lastFromChangeAt = now
     end
 
     st.predictFrom = from
@@ -849,17 +755,24 @@ local function processBall(ball, root, now)
         CONTACT_LIMIT
     )
 
-    if target == player.Name and not st.fired and info.contact < math.huge then
-        local visualRadius = getDynamicTriggerRadius(info, effectiveContactLimit)
-        local visualScore = info.contact
+    if not st.fired then
+        local priority = target == player.Name and 0 or 1
+        local current = state.visualCandidate
 
-        if not state.visualCandidate
-            or visualScore < state.visualCandidate.score then
+        if not current
+            or priority < current.priority
+            or (priority == current.priority and info.miss < current.miss) then
             state.visualCandidate = {
-                radius = visualRadius,
-                score = visualScore,
+                priority = priority,
+                miss = info.miss,
                 ball = ball.Name,
-                triggering = info.contact <= effectiveContactLimit
+                target = target,
+                contact = info.trajectoryContact,
+                limit = effectiveContactLimit,
+                willIntersect = info.trajectoryContact < math.huge,
+                triggering =
+                    target == player.Name
+                    and info.trajectoryContact <= effectiveContactLimit
             }
         end
     end
@@ -1096,10 +1009,12 @@ end
 log("[AUTO PARRY] Started")
 log("[AUTO PARRY] Contact-time detection enabled")
 log("[AUTO PARRY] Ball checked every Heartbeat")
-log("[AUTO PARRY] Curved-path acceleration tracking enabled")
-log("[AUTO PARRY] Rolling distance-history prediction enabled")
-log("[AUTO PARRY] Brief distance increases no longer erase approach history")
-log("[AUTO PARRY] Sudden speed/direction changes reseed acceleration from latest samples")
+log("[AUTO PARRY] Tracking every real ball regardless of target")
+log("[AUTO PARRY] Motion history survives target and sender changes")
+log("[AUTO PARRY] Curved-path trajectory prediction enabled")
+log("[AUTO PARRY] Distance trend is diagnostic only; it cannot trigger Block")
+log("[AUTO PARRY] Block requires target match and predicted path intersection")
+log("[AUTO PARRY] Physical hit radius:", HIT_RADIUS)
 log("[AUTO PARRY] Contact inside hit radius bypasses closing-speed rejection")
 log("[AUTO PARRY] Maximum contact limit:", CONTACT_LIMIT)
 log("[AUTO PARRY] Adaptive contact timing enabled")
@@ -1127,11 +1042,15 @@ state.heartbeat = RunService.Heartbeat:Connect(function()
     local root = character and character:FindFirstChild("HumanoidRootPart")
 
     state.visualCandidate = nil
-    radiusAdornment.Adornee = nil
-    radiusAdornment.Visible = false
+    radiusAdornment.Radius = HIT_RADIUS
+    radiusAdornment.Color3 = Color3.fromRGB(80, 205, 255)
+    radiusAdornment.Adornee =
+        state.radiusVisible and root or nil
+    radiusAdornment.Visible =
+        state.radiusVisible and root ~= nil
 
     if not state.enabled then
-        zoneLabel.Text = "ЗОНА: автоблок выключен"
+        zoneLabel.Text = "TRACK: выключен"
         return
     end
 
@@ -1139,11 +1058,18 @@ state.heartbeat = RunService.Heartbeat:Connect(function()
 
     if not root or not ballsFolder then
         state.lastStatus = "Ожидание персонажа / мяча"
-        zoneLabel.Text = "ЗОНА: ожидание персонажа / мяча"
+        zoneLabel.Text = "TRACK: ожидание персонажа / мяча"
         return
     end
 
+    local trackedCount = 0
+
     for _, ball in ipairs(ballsFolder:GetChildren()) do
+        if ball:IsA("BasePart")
+            and ball:GetAttribute("realBall") == true then
+            trackedCount = trackedCount + 1
+        end
+
         local ok, err = pcall(processBall, ball, root, now)
 
         if not ok then
@@ -1154,22 +1080,40 @@ state.heartbeat = RunService.Heartbeat:Connect(function()
     local visual = state.visualCandidate
 
     if visual then
-        radiusAdornment.Radius = visual.radius
         radiusAdornment.Color3 = visual.triggering
             and Color3.fromRGB(255, 190, 75)
             or Color3.fromRGB(80, 205, 255)
-        radiusAdornment.Adornee = state.radiusVisible and root or nil
-        radiusAdornment.Visible = state.radiusVisible
-        zoneLabel.Text = string.format(
-            "ЗОНА: %.1f studs · %s",
-            visual.radius,
-            visual.ball
-        )
+
+        local targetLabel =
+            visual.target == player.Name and "YOU" or "OTHER"
+
+        if visual.willIntersect then
+            zoneLabel.Text = string.format(
+                "T:%d | %s %s | %.2f/%.2f",
+                trackedCount,
+                visual.ball,
+                targetLabel,
+                visual.contact,
+                visual.limit
+            )
+        else
+            zoneLabel.Text = string.format(
+                "T:%d | %s %s | MISS %.1f",
+                trackedCount,
+                visual.ball,
+                targetLabel,
+                visual.miss
+            )
+        end
+
         zoneLabel.TextColor3 = visual.triggering
             and Color3.fromRGB(255, 190, 75)
             or Color3.fromRGB(145, 190, 220)
     else
-        zoneLabel.Text = "ЗОНА: нет предсказанного контакта"
+        zoneLabel.Text = string.format(
+            "T:%d | tracking all balls",
+            trackedCount
+        )
         zoneLabel.TextColor3 = Color3.fromRGB(145, 160, 180)
     end
 end)
